@@ -1,0 +1,91 @@
+name: Test and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - if: startsWith(github.ref, 'refs/tags/')
+        name: Check release tag
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Pack and start in an isolated Koishi instance
+        run: |
+          mkdir "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/smoke"
+          npm init --yes >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const { App } = require('koishi');
+          (async () => {
+            const app = new App();
+            const fork = app.plugin(require('koishi-plugin-lmstudio'), {});
+            await app.start();
+            try { assert.ok(fork.isActive); assert.ifError(fork.runtime.error); }
+            finally { await app.stop(); }
+          })().catch(err => { console.error(err); process.exitCode = 1; });
+          NODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lmstudio-package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lmstudio-package
+      - name: Publish installable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
+
+  npm-publish:
+    if: vars.PUBLISH_TO_NPM == 'true'
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lmstudio-package
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm publish ./*.tgz --access public --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -1,0 +1,48 @@
+{
+  "name": "koishi-plugin-lmstudio",
+  "version": "0.1.0",
+  "description": "LM Studio 本机聊天和视觉模型服务，支持在 Koishi 中独立使用",
+  "main": "index.cjs",
+  "files": [
+    "index.cjs",
+    "lib"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "peerDependencies": {
+    "koishi": "^4.18.0"
+  },
+  "devDependencies": {
+    "koishi": "4.18.11"
+  },
+  "author": "Mlnikko",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mlnikko/Koishi-LMStudio.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "keywords": [
+    "koishi",
+    "lm-studio",
+    "chat",
+    "vision"
+  ],
+  "koishi": {
+    "description": {
+      "zh": "通过 LM Studio 在本机进行连续对话和图片问答。"
+    },
+    "service": {
+      "implements": [
+        "lmstudio"
+      ]
+    }
+  }
+}
