@@ -19,39 +19,50 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
     if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'model-a' }, { id: 'model-b' }] }));
     if (req.url === '/api/v1/models') return res.end(JSON.stringify({ models: [{ key: 'model-a', capabilities: { vision: true } }] }));
     assert.equal(req.url, '/v1/chat/completions');
-    const value = JSON.parse(Buffer.concat(chunks));
-    requests.push(value);
+    requests.push(JSON.parse(Buffer.concat(chunks)));
     res.end(JSON.stringify({ choices: [{ message: { content: '收到 <at id="fixture"/>' } }] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
   const app = new App();
   app.baseDir = root;
   const sent = [];
   class TestBot extends Bot {
     async start() { this.online(); }
     async stop() {}
-    async sendMessage(channel, content) { sent.push(h.normalize(content)); return ['outgoing-id']; }
+    async sendMessage(_channel, content) { sent.push(h.normalize(content)); return ['outgoing-id']; }
   }
   let bot;
   app.plugin(ctx => { bot = new TestBot(ctx, {}, 'qq'); bot.user = { id: 'bot' }; });
-  const config = { dataDir: 'local', baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
-    allowedUsers: ['alice'], groupChat: true };
+  const config = {
+    dataDir: 'local',
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    allowedUsers: ['alice'],
+    groupChat: true,
+  };
   let fork = app.plugin(plugin, config);
   await app.start();
   t.after(() => app.stop());
+
   let sequence = 0;
   async function send(text, { user = 'alice', direct = true } = {}) {
     const id = String(++sequence);
-    const s = bot.session({ type: 'message', timestamp: Date.now(), user: { id: user },
-      channel: { id: direct ? user : 'group', type: direct ? 1 : 0 }, guild: direct ? undefined : { id: 'group' },
-      message: { id, elements: h.parse(text) } });
+    const s = bot.session({
+      type: 'message',
+      timestamp: Date.now(),
+      user: { id: user },
+      channel: { id: direct ? user : 'group', type: direct ? 1 : 0 },
+      guild: direct ? undefined : { id: 'group' },
+      message: { id, elements: h.parse(text) },
+    });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { off(); reject(Error('Koishi command timed out')); }, 3000);
       const off = app.on('middleware', seen => { if (seen.messageId === id) { clearTimeout(timer); off(); resolve(); } });
       bot.dispatch(s);
     });
   }
+
   await send('/lm.models');
   assert.match(sent.at(-1)?.join('') || '', /model-a\nmodel-b/);
   await send('/lm.model model-a');
@@ -61,23 +72,28 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
   fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: demo\ndescription: demonstration\n---\nuse this skill');
   await send('/lm.preset role');
   await send('/lm.skill demo');
-  const png = visionPng({width:16,height:16}).toString('base64');
+
+  const png = visionPng({ width: 16, height: 16 }).toString('base64');
   await send('/lm <img src="data:image/png;base64,' + png + '"/> 第一轮');
   assert.equal(requests.length, 1);
   assert.match(requests[0].messages[0].content, /use this preset[\s\S]*use this skill/);
   assert.equal(requests[0].messages[1].content[0].type, 'image_url');
   assert.ok(sent.at(-1).every(el => el.type === 'text'));
+
   await fork.dispose();
   fork = app.plugin(plugin, config);
   await app.lifecycle.flush();
   await send('/lm 第二轮');
   assert.equal(requests[1].messages[1].content[0].type, 'image_url');
+
   await send('/lm.new');
   await send('/lm 新话题');
   assert.equal(requests[2].messages.length, 2);
+
   await send('/lm secret', { user: 'bob' });
   await send('/lm ambient', { direct: false });
   assert.equal(requests.length, 3);
+
   await send('<at id="bot"/> /lm.model model-b', { direct: false });
   await send('<at id="bot"/> /lm 群聊', { direct: false });
   assert.equal(requests[3].model, 'model-b');
@@ -85,6 +101,138 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
 });
 
 test('rejects non-loopback endpoints before inference', () => {
-  for (const baseUrl of ['http://example.org/v1', 'http://key@localhost/v1', 'http://localhost:1234/admin'])
-    assert.throws(() => plugin.createClient({ root: '.', baseUrl }), /回环地址/);
+  for (const baseUrl of ['http://example.org/v1', 'http://key@localhost/v1', 'http://localhost:1234/admin']) {
+    assert.throws(() => plugin.createClient({ baseUrl }), /回环地址/);
+  }
+  assert.doesNotThrow(() => plugin.createClient());
+});
+
+test('Koishi commands work out of the box, preserve quotes/flags/tags, and support /lm.stop', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'koishi-lm-edge-'));
+  const requests = [];
+  let holdChat = false;
+  let chatReached;
+  const waitChat = new Promise(resolve => { chatReached = resolve; });
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'only-model' }] }));
+    requests.push(JSON.parse(Buffer.concat(chunks)));
+    if (holdChat) { chatReached(); return; }
+    res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  const app = new App({ prefix: '/' });
+  app.baseDir = root;
+  const sent = [];
+  class TestBot extends Bot {
+    async start() { this.online(); }
+    async stop() {}
+    async sendMessage(_channel, content) { sent.push(h.normalize(content)); return ['out-id']; }
+  }
+  let bot;
+  app.plugin(ctx => { bot = new TestBot(ctx, {}, 'qq'); bot.user = { id: 'bot' }; });
+  const fork = app.plugin(plugin, {
+    dataDir: 'local',
+    skillsDir: 'non-existent-skills',
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+  });
+  await app.start();
+  t.after(() => app.stop());
+  assert.ok(fork.isActive);
+
+  let seq = 0;
+  function dispatchSession(elements, quote) {
+    const id = String(++seq);
+    const s = bot.session({
+      type: 'message',
+      timestamp: Date.now(),
+      user: { id: 'anyone' },
+      channel: { id: 'anyone', type: 1 },
+      message: { id, elements, quote },
+    });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { off(); reject(Error('Koishi command timed out')); }, 3000);
+      const off = app.on('middleware', seen => { if (seen.messageId === id) { clearTimeout(timer); off(); resolve(); } });
+      bot.dispatch(s);
+    });
+  }
+
+  await dispatchSession([h.text('/lm 解释一下')], { content: '被引用内容', elements: [h.text('被引用内容')] });
+  assert.equal(requests.at(-1).messages.at(-1).content, '被引用内容\n解释一下');
+
+  await dispatchSession([h.text('/lm -v 或 --help 是什么')]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '-v 或 --help 是什么');
+
+  await dispatchSession([h.text('/lm 分析这段代码: <div>hello</div> 和 a < b && c > d')]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '分析这段代码: <div>hello</div> 和 a < b && c > d');
+
+  holdChat = true;
+  const slowDone = dispatchSession([h.text('/lm 慢任务')]);
+  await waitChat;
+  await dispatchSession([h.text('/lm.models')]);
+  assert.match(sent.at(-1).join(''), /only-model/);
+  await dispatchSession([h.text('/lm.stop')]);
+  await slowDone;
+  assert.ok(sent.some(msg => /已发送停止请求/.test(msg.join(''))));
+  assert.ok(sent.some(msg => /已停止/.test(msg.join(''))));
+
+  await dispatchSession([h.text('/lm.new')]);
+  const sessionDir = path.join(root, 'local/sessions');
+  const [stateFile] = fs.readdirSync(sessionDir);
+  fs.writeFileSync(path.join(sessionDir, stateFile), '{broken');
+  await dispatchSession([h.text('/lm.models')]);
+  assert.match(sent.at(-1).join(''), /状态文件损坏/);
+});
+
+test('ctx.lmstudio service supports direct chat, service-only mode, and isolated custom clients', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'koishi-lm-service-'));
+  const seenAuth = [];
+  const serverA = http.createServer((req, res) => {
+    seenAuth.push({ port: 'A', auth: req.headers.authorization || '' });
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'm1' }] }));
+    res.end(JSON.stringify({ choices: [{ message: { content: 'service-ok' } }] }));
+  });
+  const serverB = http.createServer((req, res) => {
+    seenAuth.push({ port: 'B', auth: req.headers.authorization || '' });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ data: [{ id: 'm2' }] }));
+  });
+  await Promise.all([
+    new Promise(r => serverA.listen(0, '127.0.0.1', r)),
+    new Promise(r => serverB.listen(0, '127.0.0.1', r)),
+  ]);
+  t.after(() => {
+    serverA.closeAllConnections(); serverA.close();
+    serverB.closeAllConnections(); serverB.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const urlA = `http://127.0.0.1:${serverA.address().port}/v1`;
+  const urlB = `http://127.0.0.1:${serverB.address().port}/v1`;
+
+  const app = new App();
+  app.baseDir = root;
+  app.plugin(plugin, { baseUrl: urlA, apiKey: 'secret-a', enableCommands: false });
+  await app.start();
+  try {
+    assert.equal(app.$commander.get('lm'), undefined, 'enableCommands: false should not register /lm');
+    const reply = await app.lmstudio.chat({ input: 'hello' });
+    assert.deepEqual(reply, { text: 'service-ok', truncated: false, model: 'm1' });
+
+    const custom = app.lmstudio.createClient({ baseUrl: urlB });
+    assert.deepEqual(await custom.models(), ['m2']);
+  } finally {
+    await app.stop();
+  }
+
+  assert.deepEqual(seenAuth, [
+    { port: 'A', auth: 'Bearer secret-a' },
+    { port: 'A', auth: 'Bearer secret-a' },
+    { port: 'B', auth: '' },
+  ]);
 });

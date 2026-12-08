@@ -1,312 +1,318 @@
+'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { LMStudioBridge } = require('../lib/client.cjs');
+const { LMStudioClient } = require('../lib/chat.cjs');
+const { parseSkill, skillContext } = require('../lib/skills.cjs');
+const { Presets } = require('../lib/presets.cjs');
 const { visionPng } = require('./vision-fixture.cjs');
 
 async function fixture(t, handler, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lmstudio-test-'));
   const requests = [];
   const server = http.createServer(async (req, res) => {
-    const chunks = []; for await (const part of req) chunks.push(part);
+    const chunks = [];
+    for await (const part of req) chunks.push(part);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
     requests.push({ url: req.url, headers: req.headers, body });
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api/v1/models') return res.end(JSON.stringify({ models: [{ key: 'local-chat',
-      loaded_instances: [{ id: 'loaded-alias' }], capabilities: { vision: options.vision !== false } }] }));
+    if (req.url === '/api/v1/models') {
+      return res.end(JSON.stringify({
+        models: [{
+          key: 'local-chat',
+          loaded_instances: [{ id: 'loaded-alias' }],
+          capabilities: { vision: options.vision !== false },
+        }],
+      }));
+    }
     if (handler) return handler(req, res, body);
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'local-chat' }, { id: 'text-embedding-nomic' }] }));
+    if (req.url === '/v1/models') {
+      return res.end(JSON.stringify({ data: [{ id: 'local-chat' }, { id: 'text-embedding-nomic' }] }));
+    }
     res.end(JSON.stringify({ choices: [{ message: { content: '本地回复' }, finish_reason: 'stop' }] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  const bridge = new LMStudioBridge({ root, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, ...options });
-  const job = (id, overrides = {}) => {
-    const dir = path.join(root, 'jobs', id); fs.mkdirSync(dir, { recursive: true });
-    return { id, dir, owner: 'alice', conversation: 'qq:alice', sessionId: 'abcd1234', model: 'local-chat',
-      input: [{ type: 'text', text: '记住暗号 8427' }], ...overrides };
-  };
-  return { root, requests, bridge, job };
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const client = new LMStudioClient({ root, baseUrl, model: 'local-chat', ...options });
+  const req = (overrides = {}) => ({
+    conversation: ['alice', 'topic-1'],
+    input: '记住暗号 8427',
+    ...overrides,
+  });
+  return { root, baseUrl, requests, client, req };
 }
 
-test('plain text without presets or skills must fit the local context budget',async t=>{
- const {bridge,job,requests}=await fixture(t,null,{historyChars:1500});
- const task=job('plain-overflow',{input:[{type:'text',text:'x'.repeat(1800)}]});
- await assert.rejects(bridge.run(task),error=>error.code==='lmstudio_context');
- assert.equal(requests.length,0);
- assert.equal(bridge.history(task).turns.length,0);
- assert.equal(fs.existsSync(path.join(task.dir,'result.json')),false);
- const fits=job('plain-boundary',{input:[{type:'text',text:'x'.repeat(1500)}]});
- await bridge.run(fits);assert.equal(requests.length,1);
+const chats = requests => requests.filter(r => r.url === '/v1/chat/completions');
+
+test('plain text without presets or skills must fit the local context budget', async t => {
+  const { client, req, requests } = await fixture(t, null, { historyChars: 1500 });
+  await assert.rejects(client.chat(req({ input: 'x'.repeat(1800) })), err => err.code === 'lmstudio_context');
+  assert.equal(requests.length, 0);
+  await client.chat(req({ input: 'x'.repeat(1500) }));
+  assert.equal(chats(requests).length, 1);
 });
 
-test('model selection excludes embeddings, validates requested models and requires a choice when ambiguous', async t => {
-  const { bridge } = await fixture(t);
-  assert.equal(await bridge.resolveModel(), 'local-chat');
-  await assert.rejects(bridge.resolveModel('missing'), /未提供聊天模型/);
-  bridge.models = async () => ['a', 'b'];
-  await assert.rejects(bridge.resolveModel(), /指定.*模型编号/);
-  assert.equal(await bridge.resolveModel('b'), 'b');
-  bridge.models = async () => [];
-  await assert.rejects(bridge.resolveModel(), /尚无聊天模型/);
+test('model selection excludes embeddings, validates requested models, and requires choice when ambiguous', async t => {
+  const { client } = await fixture(t, null, { model: '' });
+  assert.equal(await client.resolveModel(), 'local-chat');
+  await assert.rejects(client.resolveModel('missing'), /未提供聊天模型/);
+  client.api.models = async () => ['a', 'b'];
+  await assert.rejects(client.resolveModel(), /指定.*模型编号/);
+  assert.equal(await client.resolveModel('b'), 'b');
+  client.api.models = async () => [];
+  await assert.rejects(client.resolveModel(), /尚无聊天模型/);
 });
 
-test('memory guardrail rejection gives an actionable failure without saving a fabricated turn', async t => {
-  const { bridge, job, requests } = await fixture(t, (req, res) => {
+test('stateless chat works without root and memory guardrail rejection saves nothing', async t => {
+  const { baseUrl, requests } = await fixture(t);
+  const stateless = new LMStudioClient({ baseUrl });
+  const reply = await stateless.chat({ input: '你好' });
+  assert.deepEqual(reply, { text: '本地回复', truncated: false, model: 'local-chat' });
+  assert.equal(chats(requests).length, 1);
+
+  const oom = await fixture(t, (_req, res) => {
     res.statusCode = 400;
     res.end(JSON.stringify({ error: { message: 'Failed to load model: insufficient system resources; requires 28.99 GB of memory' } }));
   });
-  const task = job('aaaaaaaaaaaa');
-  await assert.rejects(bridge.run(task), error => error.code === 'lmstudio_memory' && /内存不足.*较小模型/.test(error.message));
-  assert.equal(requests.length, 1); assert.equal(bridge.history(task).turns.length, 0);
-  assert.equal(fs.existsSync(path.join(task.dir, 'result.json')), false);
+  await assert.rejects(oom.client.chat(oom.req()), err => err.code === 'lmstudio_memory' && /内存不足/.test(err.message));
+  assert.equal(oom.client.history.load([oom.baseUrl, ['alice', 'topic-1'], 'local-chat']).turns.length, 0);
 });
 
-test('context persists across restart, isolates owners/chats/sessions/models, and stores recoverable replies', async t => {
-  const { bridge, requests, job } = await fixture(t, null, { apiKey: 'local-secret' });
-  const first = job('aaaaaaaaaaaa');
-  assert.deepEqual(await bridge.run(first), [{ type: 'text', text: '本地回复' }]);
-  const rebooted = new LMStudioBridge({ ...bridge });
-  await rebooted.run(job('bbbbbbbbbbbb', { input: [{ type: 'text', text: '暗号是什么？' }] }));
-  assert.deepEqual(requests[1].body.messages, [
-    { role: 'user', content: '记住暗号 8427' }, { role: 'assistant', content: '本地回复' }, { role: 'user', content: '暗号是什么？' },
+test('history persists across restart, isolates conversations/models, replays idempotent IDs, and clears cleanly', async t => {
+  const { root, baseUrl, client, requests, req } = await fixture(t, null, { apiKey: 'local-secret' });
+  const first = await client.chat(req({ id: 'msg-1' }));
+  assert.deepEqual(first, { text: '本地回复', truncated: false, model: 'local-chat' });
+
+  const rebooted = new LMStudioClient({ root, baseUrl, apiKey: 'local-secret', model: 'local-chat' });
+  await rebooted.chat(req({ id: 'msg-2', input: '暗号是什么？' }));
+  assert.deepEqual(chats(requests)[1].body.messages, [
+    { role: 'user', content: '记住暗号 8427' },
+    { role: 'assistant', content: '本地回复' },
+    { role: 'user', content: '暗号是什么？' },
   ]);
   assert.equal(requests[0].headers.authorization, 'Bearer local-secret');
-  assert.equal(requests[0].body.model, 'local-chat'); assert.equal(requests[0].body.stream, false);
-  assert.equal(fs.readFileSync(path.join(first.dir, 'reply.md'), 'utf8'), '本地回复');
-  for (const [index, overrides] of [{ owner: 'bob' }, { conversation: 'qq:group' }, { sessionId: 'new' }, { model: 'other-model' }].entries()) {
-    await rebooted.run(job(`isolation-${index}`, overrides));
-    assert.equal(requests.at(-1).body.messages.length, 1);
+
+  for (const overrides of [
+    { conversation: ['bob', 'topic-1'] },
+    { conversation: ['alice', 'topic-2'] },
+    { model: 'other-model' },
+  ]) {
+    await rebooted.chat(req(overrides));
+    assert.equal(chats(requests).at(-1).body.messages.length, 1);
   }
-  const before = requests.length;
-  await rebooted.run(first); assert.equal(requests.length, before, 'committed jobs cannot generate twice');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(first.dir, 'result.json'))).id, first.id);
+
+  const beforeReplay = requests.length;
+  const replayed = await rebooted.chat(req({ id: 'msg-1' }));
+  assert.equal(requests.length, beforeReplay, 'committed turn ID must replay without regenerating');
+  assert.equal(replayed.text, '本地回复');
+
+  rebooted.clearHistory(['alice', 'topic-1'], 'local-chat');
+  await rebooted.chat(req({ id: 'msg-3', input: '清空后的新消息' }));
+  assert.equal(chats(requests).at(-1).body.messages.length, 1);
 });
 
-test('history budget drops whole pairs and retention does not depend on task files', async t => {
-  const { bridge, requests, job } = await fixture(t, null, { historyTurns: 1 });
-  const first = job('aaaaaaaaaaaa'); await bridge.run(first);
-  fs.rmSync(first.dir, { recursive: true });
-  await bridge.run(job('bbbbbbbbbbbb', { input: [{ type: 'text', text: '第二轮' }] }));
-  await bridge.run(job('cccccccccccc', { input: [{ type: 'text', text: '第三轮' }] }));
-  assert.deepEqual(requests.at(-1).body.messages.map(m => m.content), ['第二轮', '本地回复', '第三轮']);
-  const latest = job('dddddddddddd');
-  bridge.historyChars = latest.input[0].text.length;
-  await bridge.run(latest);
-  assert.equal(requests.at(-1).body.messages.length, 1);
+test('history budget drops whole pairs by turns and char limits', async t => {
+  const { client, requests, req } = await fixture(t, null, { historyTurns: 1 });
+  await client.chat(req({ input: '第一轮' }));
+  await client.chat(req({ input: '第二轮' }));
+  await client.chat(req({ input: '第三轮' }));
+  assert.deepEqual(chats(requests).at(-1).body.messages.map(m => m.content), ['第二轮', '本地回复', '第三轮']);
+
+  client.history.historyChars = 4;
+  await client.chat(req({ input: '短消息!' }));
+  assert.equal(chats(requests).at(-1).body.messages.length, 1);
 });
 
-test('cancellation and timeout leave no successful history or receipt and never auto-retry', async t => {
-  let reached; const started = new Promise(resolve => { reached = resolve; });
-  const { bridge, job, requests } = await fixture(t, () => reached());
-  const controller = new AbortController(), first = job('aaaaaaaaaaaa');
-  const running = bridge.run(first, { signal: controller.signal });
-  await started; controller.abort();
+test('cancellation and timeout leave no committed history and never auto-retry', async t => {
+  let reached;
+  const started = new Promise(resolve => { reached = resolve; });
+  const { baseUrl, client, req, requests } = await fixture(t, () => reached());
+  const controller = new AbortController();
+  const running = client.chat(req({ signal: controller.signal }));
+  await started;
+  controller.abort();
   await assert.rejects(running, err => err.code === 'cancelled');
-  assert.equal(fs.existsSync(bridge.historyFile(first).file), false);
-  assert.equal(fs.existsSync(path.join(first.dir, 'result.json')), false);
-  const second = job('bbbbbbbbbbbb');
-  await assert.rejects(bridge.run(second, { timeoutMs: 25 }), err => err.code === 'execution_stopped');
-  // A short deadline can expire before the server receives the second request
-  // on a loaded CI host. Either outcome must remain a single attempt.
+  assert.equal(fs.existsSync(client.history.location([baseUrl, ['alice', 'topic-1'], 'local-chat']).file), false);
+
+  await assert.rejects(client.chat(req({ timeoutMs: 25 })), err => err.code === 'timeout');
   assert.ok(requests.length >= 1 && requests.length <= 2);
-  assert.equal(fs.existsSync(bridge.historyFile(second).file), false);
-  assert.equal(fs.existsSync(path.join(second.dir, 'result.json')), false);
+  assert.equal(fs.existsSync(client.history.location([baseUrl, ['alice', 'topic-1'], 'local-chat']).file), false);
 });
 
-test('HTTP/model failures and empty replies remain failures without committing context', async t => {
-  let mode = 'auth';
-  const { bridge, job } = await fixture(t, (req, res) => {
-    if (mode === 'auth') { res.statusCode = 401; return res.end('{"error":{"message":"unauthorized"}}'); }
+test('HTTP/auth/empty/oversized/stream errors and non-JSON 502 produce domain errors', async t => {
+  let mode = 'auth-json';
+  const { client, req } = await fixture(t, (httpReq, res) => {
+    if (httpReq.url === '/v1/models') {
+      res.statusCode = 502;
+      res.setHeader('Content-Type', 'text/plain');
+      return res.end('Bad Gateway');
+    }
+    if (mode === 'auth-json') { res.statusCode = 401; return res.end('{"error":{"message":"unauthorized"}}'); }
+    if (mode === 'auth-html') { res.statusCode = 401; return res.end('<html>auth required</html>'); }
     if (mode === 'http') { res.statusCode = 400; return res.end('{"error":{"message":"context window exceeded"}}'); }
-    res.end('{"choices":[{"message":{"content":""}}]}');
+    if (mode === 'empty') return res.end('{"choices":[{"message":{"content":""}}]}');
+    if (mode === 'large') return res.end(JSON.stringify({ choices: [{ message: { content: 'x'.repeat(1024 * 1024 + 32) } }] }));
+    res.socket.destroy();
   });
-  const first = job('aaaaaaaaaaaa');
-  await assert.rejects(bridge.run(first), /lmStudioApiKey/);
-  mode = 'http'; await assert.rejects(bridge.run(first), /context window exceeded/);
-  mode = 'empty'; await assert.rejects(bridge.run(first), /未返回可用/);
-  assert.equal(fs.existsSync(bridge.historyFile(first).file), false);
+
+  await assert.rejects(client.models(), err => err.code === 'lmstudio_protocol' && /HTTP 502/.test(err.message));
+  await assert.rejects(client.chat(req()), err => err.code === 'lmstudio_auth' && /apiKey/.test(err.message));
+  mode = 'auth-html';
+  await assert.rejects(client.chat(req()), err => err.code === 'lmstudio_auth');
+  mode = 'http';
+  await assert.rejects(client.chat(req()), /context window exceeded/);
+  mode = 'empty';
+  await assert.rejects(client.chat(req()), err => err.code === 'empty_reply');
+  mode = 'large';
+  await assert.rejects(client.chat(req()), err => err.code === 'lmstudio_reply_large');
+  mode = 'reset';
+  await assert.rejects(client.chat(req()), err => err.code === 'lmstudio_offline');
 });
 
-test('non-JSON authentication responses still identify the actionable authentication failure',async t=>{
- const {bridge,job}=await fixture(t,(_req,res)=>{res.statusCode=401;res.end('<html>authentication required</html>');});
- await assert.rejects(bridge.run(job('html-auth')),err=>err.code==='lmstudio_auth');
+test('length-limited responses disclose truncation and check reply size before committing history', async t => {
+  let content = '半段回复';
+  const { baseUrl, client, req } = await fixture(t, (_req, res) => {
+    res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'length' }] }));
+  });
+  const reply = await client.chat(req({ conversation: ['alice', 'trunc-1'] }));
+  assert.equal(reply.truncated, true);
+  assert.match(reply.text, /生成上限/);
+
+  content = 'a'.repeat(65530);
+  await assert.rejects(client.chat(req({ conversation: ['alice', 'trunc-2'] })), err => err.code === 'reply_too_large');
+  assert.equal(fs.existsSync(client.history.location([baseUrl, ['alice', 'trunc-2'], 'local-chat']).file), false);
+
+  await assert.rejects(client.chat(req({ input: '   ' })), err => err.code === 'lmstudio_input');
 });
 
-test('repeated historical images are read and encoded once per request but revalidated on the next message',async t=>{
- const {bridge,job,requests}=await fixture(t);
- const first=imageJob(job,'cache-first',[{type:'image',file:'input-0.png'}]);await bridge.run(first);
- await bridge.run(imageJob(job,'cache-second',[{type:'image',file:'input-0.png'}]));
- const original=bridge.readImage.bind(bridge);
- const read=t.mock.method(bridge,'readImage',(...args)=>original(...args));
- await bridge.run(job('cache-followup'));
- assert.equal(read.mock.calls.length,1);
- const images=chats(requests).at(-1).body.messages.filter(m=>m.role==='user'&&Array.isArray(m.content));
- assert.equal(images.length,2);assert.deepEqual(images[0].content,images[1].content);
- const history=bridge.history(first),asset=history.turns[0].input[0].asset;
- fs.writeFileSync(path.join(history.assets,asset),visionPng({width:64,height:40,variant:1}));
- await assert.rejects(bridge.run(job('cache-tampered')),/校验失败/);
- assert.equal(chats(requests).length,3);
-});
-
-test('length-limited responses disclose truncation and invalid image paths are never submitted', async t => {
-  const { bridge, job, requests } = await fixture(t, (req, res) => res.end('{"choices":[{"message":{"content":"半段回复"},"finish_reason":"length"}]}'));
-  assert.match((await bridge.run(job('aaaaaaaaaaaa')))[0].text, /生成上限/);
-  await assert.rejects(bridge.run(job('bbbbbbbbbbbb', { input: [{ type: 'image', file: '../input-0.png' }] })), /文件名无效/);
-  assert.equal(requests.length, 1);
-});
-
-function imageJob(job, id, input, overrides = {}) {
-  const value = job(id, { input, ...overrides });
-  let index = 0;
-  for (const segment of input) if (segment.type === 'image')
-    fs.writeFileSync(path.join(value.dir, segment.file), visionPng({ width: 64, height: 40, variant: index++ }));
-  return value;
-}
-const chats = requests => requests.filter(r => r.url === '/v1/chat/completions');
-
-test('skill context is pinned with presets, budgets include both, and image history never stores injected instructions', async t => {
-  const { parseSkill, skillContext } = require('../lib/skills.cjs');
-  const { Presets } = require('../lib/presets.cjs');
-  const { root, bridge, job, requests } = await fixture(t, null, { historyChars: 1500 });
-  const skill = parseSkill('---\nname: summarize\ndescription: 整理材料\n---\n保留事实与数值。', 'summarize');
+test('presets and skills pin system prompt, apply sampling params, and reserve context budget', async t => {
+  const { root, baseUrl, client, req, requests } = await fixture(t, null, { historyChars: 1500, maxTokens: 1024 });
   const presets = new Presets(path.join(root, 'presets'));
   fs.writeFileSync(path.join(presets.dir, 'role.md'), '保持角色口吻');
-  const preset = presets.read('role'), system = preset.prompt + '\n\n' + skillContext(skill);
-  const first = imageJob(job, 'skill-image', [{ type: 'image', file: 'input-0.png' }], { skill, preset });
-  await bridge.run(first);
-  assert.equal(chats(requests)[0].body.messages[0].content, system);
+  const preset = { ...presets.read('role'), request: { temperature: 0.5, max_tokens: 4096 } };
+  const skill = parseSkill('---\nname: summarize\ndescription: 整理材料\n---\n保留事实与数值。', 'summarize');
+  const expectedSystem = preset.prompt + '\n\n' + skillContext(skill);
+
+  const img = visionPng({ width: 32, height: 32 });
+  await client.chat(req({ input: [{ type: 'image', bytes: img }], preset, skill }));
+  assert.equal(chats(requests)[0].body.messages[0].content, expectedSystem);
   assert.equal(chats(requests)[0].body.messages[1].content[0].type, 'image_url');
-  await new LMStudioBridge({ ...bridge }).run(job('skill-next', { skill, preset, input: [{ type: 'text', text: '接着原图说' }] }));
+  assert.equal(chats(requests)[0].body.temperature, 0.5);
+  assert.equal(chats(requests)[0].body.max_tokens, 1024, 'preset max_tokens must be capped by client maxTokens');
+
+  const rebooted = new LMStudioClient({ root, baseUrl, model: 'local-chat', historyChars: 1500 });
+  await rebooted.chat(req({ input: '接着原图说', preset, skill }));
   const messages = chats(requests).at(-1).body.messages;
-  assert.equal(messages[0].content, system);
+  assert.equal(messages[0].content, expectedSystem);
   assert.equal(messages.at(-1).content, '接着原图说');
   assert.equal(messages.filter(m => m.role === 'system').length, 1);
+
   const before = requests.length;
-  await assert.rejects(bridge.run(job('skill-invalid', { skill: { ...skill, revision: 'bad' } })), /快照/);
-  await assert.rejects(bridge.run(job('skill-overflow', { skill, preset, input: [{ type: 'text', text: 'x'.repeat(1501 - system.length) }] })), /上下文字数/);
+  await assert.rejects(
+    client.chat(req({ input: 'x'.repeat(1501 - expectedSystem.length), preset, skill })),
+    err => err.code === 'lmstudio_context',
+  );
   assert.equal(requests.length, before);
 });
 
-test('preset system prompts survive history trimming, reserve budget and remain compatible with image turns', async t => {
-  const { Presets } = require('../lib/presets.cjs');
-  const { root, bridge, job, requests } = await fixture(t, null, { historyChars: 60 });
-  const presets = new Presets(path.join(root, 'presets'));
-  fs.writeFileSync(path.join(presets.dir, 'role.md'), 'r'.repeat(40));
-  const preset = presets.read('role');
-  const first = imageJob(job, 'preset-image', [{ type: 'image', file: 'input-0.png' }], { preset });
-  await bridge.run(first);
-  assert.deepEqual(chats(requests)[0].body.messages[0], { role: 'system', content: preset.prompt });
-  assert.equal(chats(requests)[0].body.messages[1].content[0].type, 'image_url');
-  await new LMStudioBridge({ ...bridge }).run(job('preset-next', { preset, input: [{ type: 'text', text: 'x'.repeat(20) }] }));
-  const messages = chats(requests).at(-1).body.messages;
-  assert.deepEqual(messages, [{ role: 'system', content: preset.prompt }, { role: 'user', content: 'x'.repeat(20) }]);
-  const before = requests.length;
-  await assert.rejects(bridge.run(job('preset-overflow', { preset, input: [{ type: 'text', text: 'x'.repeat(21) }] })), /上下文字数/);
-  await assert.rejects(bridge.run(job('preset-invalid', { preset: { ...preset, revision: 'bad' } })), /快照/);
-  assert.equal(requests.length, before, 'invalid presets must fail before any HTTP submission');
-  await bridge.run(first); assert.equal(requests.length, before, 'replaying a committed result never regenerates');
-});
-
-test('mixed images preserve their order and exact pixels after restart and job-file pruning', async t => {
-  const { bridge, job, requests } = await fixture(t);
-  const first = imageJob(job, 'vision-first', [
-    { type: 'text', text: '左图' }, { type: 'image', file: 'input-0.png' },
-    { type: 'text', text: '右图' }, { type: 'image', file: 'input-1.png' }, { type: 'text', text: '比较它们' },
-  ]);
-  const pixels = ['input-0.png', 'input-1.png'].map(name => fs.readFileSync(path.join(first.dir, name)));
-  await bridge.run(first);
+test('multimodal history preserves order and pixels, caches within a request, checks vision, and prunes assets', async t => {
+  const { root, baseUrl, client, req, requests } = await fixture(t);
+  const left = visionPng({ width: 64, height: 40, variant: 0 });
+  const right = visionPng({ width: 64, height: 40, variant: 1 });
+  await client.chat(req({
+    input: [
+      { type: 'text', text: '左图' }, { type: 'image', bytes: left },
+      { type: 'text', text: '右图' }, { type: 'image', bytes: right },
+      { type: 'text', text: '比较它们' },
+    ],
+  }));
   const payload = chats(requests)[0].body.messages[0].content;
   assert.deepEqual(payload.map(s => s.type), ['text', 'image_url', 'text', 'image_url', 'text']);
-  assert.deepEqual(payload.filter(s => s.type === 'image_url').map(s => Buffer.from(s.image_url.url.split(',')[1], 'base64')), pixels);
-  const saved = bridge.history(first); assert.equal(saved.turns[0].input.length, 5);
+  assert.deepEqual(
+    payload.filter(s => s.type === 'image_url').map(s => Buffer.from(s.image_url.url.split(',')[1], 'base64')),
+    [left, right],
+  );
+
+  const saved = client.history.load([baseUrl, ['alice', 'topic-1'], 'local-chat']);
   assert.doesNotMatch(fs.readFileSync(saved.file, 'utf8'), /base64/);
   assert.equal(fs.readdirSync(saved.assets).length, 2);
-  fs.rmSync(first.dir, { recursive: true });
-  const rebooted = new LMStudioBridge({ ...bridge });
-  await rebooted.run(job('vision-second', { input: [{ type: 'text', text: '刚才左图是什么颜色？' }] }));
-  assert.deepEqual(chats(requests)[1].body.messages[0].content, payload);
-  assert.equal(chats(requests)[1].body.messages.at(-1).content, '刚才左图是什么颜色？');
-  for (const [index, overrides] of [{ owner: 'bob' }, { conversation: 'qq:group' }, { sessionId: 'new' }, { model: 'other-model' }].entries()) {
-    await rebooted.run(job('vision-isolated-' + index, overrides));
-    assert.equal(chats(requests).at(-1).body.messages.length, 1);
-  }
+
+  // Send same image twice in history and verify single disk read per request.
+  await client.chat(req({ input: [{ type: 'image', bytes: left }] }));
+  const readSpy = t.mock.method(client.history, 'readAsset');
+  await client.chat(req({ input: '再描述一次' }));
+  assert.equal(readSpy.mock.calls.length, 2, 'unique assets are read once each per request');
+
+  // Tampering, missing asset, and symlink detection.
+  const firstAsset = path.join(saved.assets, saved.turns[0].input[1].asset);
+  fs.writeFileSync(firstAsset, right);
+  await assert.rejects(client.chat(req({ input: 'tampered' })), /校验失败/);
+  fs.unlinkSync(firstAsset);
+  await assert.rejects(client.chat(req({ input: 'missing' })), /文件缺失/);
+  const decoy = path.join(root, 'decoy.png');
+  fs.writeFileSync(decoy, left);
+  fs.symlinkSync(decoy, firstAsset);
+  await assert.rejects(client.chat(req({ input: 'symlink' })), /文件无效/);
+
+  // Loaded model alias + vision rejection.
+  const noVision = await fixture(t, null, { vision: false });
+  await assert.rejects(noVision.client.chat(noVision.req({ input: [{ type: 'image', bytes: left }] })), /不支持图片/);
+  assert.equal(chats(noVision.requests).length, 0);
+
+  const aliasFixture = await fixture(t);
+  await aliasFixture.client.chat(aliasFixture.req({ model: 'loaded-alias', input: [{ type: 'image', bytes: left }] }));
+  assert.equal(chats(aliasFixture.requests)[0].body.model, 'loaded-alias');
+
+  // Budget pruning cleans unreferenced assets.
+  const tight = await fixture(t, null, { historyImages: 1 });
+  await tight.client.chat(tight.req({ input: [{ type: 'image', bytes: left }] }));
+  const tightStore = tight.client.history.load([tight.baseUrl, ['alice', 'topic-1'], 'local-chat']);
+  const oldAsset = fs.readdirSync(tightStore.assets)[0];
+  await tight.client.chat(tight.req({ input: [{ type: 'text', text: '新图' }, { type: 'image', bytes: right }] }));
+  assert.equal(chats(tight.requests)[1].body.messages.length, 1);
+  assert.equal(fs.existsSync(path.join(tightStore.assets, oldAsset)), false);
+  await assert.rejects(
+    tight.client.chat(tight.req({ input: [{ type: 'image', bytes: left }, { type: 'image', bytes: right }] })),
+    /图片超过/,
+  );
 });
 
-test('image-only prompts and loaded model aliases are accepted without fabricated instructions', async t => {
-  const { bridge, job, requests } = await fixture(t);
-  await bridge.run(imageJob(job, 'only-image', [{ type: 'image', file: 'input-0.png' }], { model: 'loaded-alias' }));
-  assert.deepEqual(chats(requests)[0].body.messages[0].content.map(s => s.type), ['image_url']);
-  assert.equal(chats(requests)[0].body.model, 'loaded-alias');
-});
+test('concurrent chats on the same conversation serialize cleanly and corrupt history files fail safely', async t => {
+  let count = 0;
+  let releaseFirst;
+  const firstEntered = new Promise(resolve => { releaseFirst = resolve; });
+  let finishFirst;
+  const holdFirst = new Promise(resolve => { finishFirst = resolve; });
+  const { baseUrl, client, req, requests } = await fixture(t, (_req, res) => {
+    const idx = ++count;
+    if (idx === 1) {
+      releaseFirst();
+      return holdFirst.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '回复1' }, finish_reason: 'stop' }] })));
+    }
+    res.end(JSON.stringify({ choices: [{ message: { content: `回复${idx}` }, finish_reason: 'stop' }] }));
+  });
 
-test('vision capability is checked before inference, including text follow-ups with image history', async t => {
-  const { bridge, job, requests } = await fixture(t, null, { vision: false });
-  const first = imageJob(job, 'unsupported', [{ type: 'image', file: 'input-0.png' }]);
-  await assert.rejects(bridge.run(first), /不支持图片/);
-  assert.equal(chats(requests).length, 0);
-  assert.equal(fs.existsSync(bridge.historyFile(first).file), false);
-  const good = await fixture(t);
-  await good.bridge.run(imageJob(good.job, 'supported', [{ type: 'image', file: 'input-0.png' }]));
-  good.bridge.ensureVision = bridge.ensureVision.bind(bridge);
-  await assert.rejects(good.bridge.run(good.job('followup')), /不支持图片/);
-  assert.equal(chats(good.requests).length, 1);
-});
-
-test('legacy text history remains readable and acquires image context without migrating old records', async t => {
-  const { bridge, job, requests } = await fixture(t);
-  const first = job('legacy'); const history = bridge.historyFile(first);
-  fs.mkdirSync(path.dirname(history.file), { recursive: true });
-  fs.writeFileSync(history.file, JSON.stringify({ version: 1, identity: history.identity,
-    turns: [{ id: 'old', user: '旧问题', assistant: '旧回答' }] }));
-  await bridge.run(imageJob(job, 'new-image', [{ type: 'image', file: 'input-0.png' }]));
-  assert.deepEqual(chats(requests)[0].body.messages.slice(0, 2), [
-    { role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' },
-  ]);
-});
-
-test('image count/byte budgets drop whole turns and remove only unreferenced assets', async t => {
-  const { bridge, job, requests } = await fixture(t, null, { historyImages: 1 });
-  const first = imageJob(job, 'first-image', [{ type: 'image', file: 'input-0.png' }]); await bridge.run(first);
-  const saved = bridge.history(first), oldAsset = fs.readdirSync(saved.assets)[0];
-  const second = imageJob(job, 'second-image', [{ type: 'text', text: '新图' }, { type: 'image', file: 'input-0.png' }]);
-  fs.writeFileSync(path.join(second.dir, 'input-0.png'), visionPng({ width: 64, height: 40, variant: 1 }));
-  await bridge.run(second);
-  assert.equal(chats(requests)[1].body.messages.length, 1, 'old pair is removed before the new image is submitted');
-  assert.equal(fs.readdirSync(saved.assets).length, 1); assert.equal(fs.existsSync(path.join(saved.assets, oldAsset)), false);
-  const tooMany = imageJob(job, 'too-many', [{ type: 'image', file: 'input-0.png' }, { type: 'image', file: 'input-1.png' }]);
-  await assert.rejects(bridge.run(tooMany), /图片超过/);
-  bridge.historyImageBytes = 1;
-  await bridge.run(job('text-after-budget'));
-  assert.equal(chats(requests).at(-1).body.messages.length, 1);
-  assert.deepEqual(fs.readdirSync(saved.assets), []);
-  await assert.rejects(bridge.run(imageJob(job, 'too-large', [{ type: 'image', file: 'input-0.png' }])), /图片超过/);
-});
-
-test('tampered, missing and symlinked images fail without submitting or changing committed history', async t => {
-  const { bridge, job, requests } = await fixture(t);
-  const first = imageJob(job, 'valid-image', [{ type: 'image', file: 'input-0.png' }]); await bridge.run(first);
-  const saved = bridge.history(first), asset = path.join(saved.assets, saved.turns[0].input[0].asset);
-  const before = fs.readFileSync(saved.file, 'utf8');
-  fs.writeFileSync(asset, visionPng({ width: 64, height: 40, variant: 1 }));
-  await assert.rejects(bridge.run(job('tampered')), /校验失败/);
-  fs.unlinkSync(asset);
-  await assert.rejects(bridge.run(job('missing')), /文件缺失/);
-  fs.symlinkSync(path.join(first.dir, 'input-0.png'), asset);
-  await assert.rejects(bridge.run(job('symlink')), /文件无效/);
-  assert.equal(chats(requests).length, 1); assert.equal(fs.readFileSync(saved.file, 'utf8'), before);
-});
-
-test('cancelled image inference saves neither a turn nor conversation images', async t => {
-  let reached; const started = new Promise(resolve => { reached = resolve; });
-  const { bridge, job, requests } = await fixture(t, () => reached());
-  const first = imageJob(job, 'cancel-image', [{ type: 'image', file: 'input-0.png' }]);
-  const controller = new AbortController(), running = bridge.run(first, { signal: controller.signal });
-  await started; controller.abort(); await assert.rejects(running, err => err.code === 'cancelled');
-  const history = bridge.historyFile(first);
-  assert.equal(fs.existsSync(history.file), false); assert.equal(fs.existsSync(history.assets), false);
+  const p1 = client.chat(req({ input: '问题1' }));
+  await firstEntered;
+  const p2 = client.chat(req({ input: '问题2' }));
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(chats(requests).length, 1);
+  finishFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.text, '回复1');
+  assert.equal(r2.text, '回复2');
+  assert.deepEqual(chats(requests)[1].body.messages.map(m => m.content), ['问题1', '回复1', '问题2']);
+
+  const loc = client.history.location([baseUrl, ['alice', 'bad'], 'local-chat']);
+  fs.mkdirSync(path.dirname(loc.file), { recursive: true });
+  fs.writeFileSync(loc.file, '{broken');
+  await assert.rejects(client.chat(req({ conversation: ['alice', 'bad'] })), err => err.code === 'lmstudio_history');
 });
