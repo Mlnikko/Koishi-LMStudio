@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-lmstudio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "LM Studio 本机聊天和视觉模型服务，支持在 Koishi 中独立使用",
   "main": "index.cjs",
   "types": "index.d.ts",
@@ -45,6 +45,7 @@
       "implements": [
         "lmstudio"
       ]
-    }
+    },
+    "preview": true
   }
 }

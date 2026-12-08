@@ -4,10 +4,10 @@
 
 ## 安装与快速开始
 
-从 GitHub Release 或 GitHub Actions 的 `lmstudio-package` 产物获取安装包（若已发布到 npm 也可直接按包名安装），在 Koishi 实例目录执行：
+在 Koishi 实例目录通过 npm 安装，或从 GitHub Release 下载 `.tgz` 离线安装：
 
 ```bash
-npm install ./koishi-plugin-lmstudio-0.1.0.tgz
+npm install koishi-plugin-lmstudio
 ```
 
 启用插件后即可在私聊中使用 `/lm` 对话（默认连接 `http://127.0.0.1:1234/v1`；当 LM Studio 仅加载单个聊天模型时无需手动选择模型）：
