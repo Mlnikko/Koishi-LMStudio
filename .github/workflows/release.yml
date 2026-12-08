@@ -12,6 +12,10 @@ permissions:
 
 jobs:
   test-and-pack:
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,16 +24,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
           package-manager-cache: false
-      - if: startsWith(github.ref, 'refs/tags/')
+      - if: matrix.node-version == 22 && startsWith(github.ref, 'refs/tags/')
         name: Check release tag
         run: |
           test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
       - run: npm test
-      - name: Pack and start in an isolated Koishi instance
+      - if: matrix.node-version == 22
+        name: Pack and start in an isolated Koishi instance
         run: |
           mkdir "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
@@ -47,7 +52,8 @@ jobs:
             finally { await app.stop(); }
           })().catch(err => { console.error(err); process.exitCode = 1; });
           NODE
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: matrix.node-version == 22
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lmstudio-package
           path: ${{ runner.temp }}/package/*.tgz
@@ -72,7 +78,6 @@ jobs:
           fi
 
   npm-publish:
-    if: vars.PUBLISH_TO_NPM == 'true'
     needs: github-release
     runs-on: ubuntu-latest
     permissions:
@@ -87,9 +92,12 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Ensure npm supports Trusted Publishing
+      - run: npm install --global npm@11.21.2 --ignore-scripts --no-audit --no-fund
+      - name: Publish to npm if not already published
         run: |
-          if [ "$(printf '%s\n' 11.5.1 "$(npm -v)" | sort -V | head -n1)" != "11.5.1" ]; then
-            npm install -g npm@latest
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! npm view "koishi-plugin-lmstudio@$VERSION" version >/dev/null 2>&1; then
+            npm publish ./*.tgz --access public --ignore-scripts
           fi
-      - run: npm publish ./*.tgz --access public --ignore-scripts --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

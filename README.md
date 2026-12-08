@@ -126,4 +126,4 @@ npm test
 npm pack --dry-run
 ```
 
-推送到 `main` 或提交 PR 时，GitHub Actions 会自动运行测试、打包并在独立 Koishi 实例中验收安装；推送匹配 `package.json` 版本的 `vX.Y.Z` 标签后自动发布 GitHub Release。若需同时通过 npm Trusted Publishing（OIDC 免密钥）自动发布到 npm，在 npm 包设置中绑定本仓库与 `release.yml` 工作流，并在 GitHub 仓库 Variables 中设置 `PUBLISH_TO_NPM=true` 即可（无需配置长期 `NPM_TOKEN`）。
+推送到 `main` 或提交 PR 时，GitHub Actions 会自动在 Node 20/22 运行测试、打包并在独立 Koishi 实例中验收安装；推送匹配 `package.json` 版本的 `vX.Y.Z` 标签后自动发布 GitHub Release，并通过 npm Trusted Publishing（OIDC 免密钥，兼容 `NPM_TOKEN` 回退）幂等发布到 npm。请在 npm 包设置中绑定本仓库与 `release.yml` 工作流。
