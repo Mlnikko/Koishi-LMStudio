@@ -167,8 +167,27 @@ test('Koishi commands work out of the box, preserve quotes/flags/tags, and suppo
   await dispatchSession([h.text('/lm -v 或 --help 是什么')]);
   assert.equal(requests.at(-1).messages.at(-1).content, '-v 或 --help 是什么');
 
+  // Simulate @koishijs/plugin-help attaching -h/--help onto /lm.
+  app.$commander.get('lm').option('help', '-h, --help', { hidden: true });
+  await dispatchSession([h.text('/lm --help 是什么')]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '--help 是什么');
+  await dispatchSession([h.text('/lm -h 是什么')]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '-h 是什么');
+  await dispatchSession([h.text('/lm --no-cache 是什么')]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '--no-cache 是什么');
+
+  // Nested Koishi elements are flattened properly.
+  await dispatchSession([h.text('/lm '), h('p', [h('span', [h.text('嵌套文本')])])]);
+  assert.equal(requests.at(-1).messages.at(-1).content, '嵌套文本');
+
   await dispatchSession([h.text('/lm 分析这段代码: <div>hello</div> 和 a < b && c > d')]);
   assert.equal(requests.at(-1).messages.at(-1).content, '分析这段代码: <div>hello</div> 和 a < b && c > d');
+
+  // Single-model default mode tracks active model and cleans history files on /lm.new.
+  const historyDir = path.join(root, 'local/history');
+  assert.ok(fs.readdirSync(historyDir).some(f => f.endsWith('.json')));
+  await dispatchSession([h.text('/lm.new')]);
+  assert.deepEqual(fs.readdirSync(historyDir).filter(f => f.endsWith('.json')), []);
 
   holdChat = true;
   const slowDone = dispatchSession([h.text('/lm 慢任务')]);
@@ -180,11 +199,16 @@ test('Koishi commands work out of the box, preserve quotes/flags/tags, and suppo
   assert.ok(sent.some(msg => /已发送停止请求/.test(msg.join(''))));
   assert.ok(sent.some(msg => /已停止/.test(msg.join(''))));
 
-  await dispatchSession([h.text('/lm.new')]);
   const sessionDir = path.join(root, 'local/sessions');
   const [stateFile] = fs.readdirSync(sessionDir);
   fs.writeFileSync(path.join(sessionDir, stateFile), '{broken');
+  // Stateless commands keep working even when the session file is corrupt.
   await dispatchSession([h.text('/lm.models')]);
+  assert.match(sent.at(-1).join(''), /only-model/);
+  await dispatchSession([h.text('/lm.stop')]);
+  assert.match(sent.at(-1).join(''), /没有进行中/);
+  // Stateful commands report the corrupt state cleanly.
+  await dispatchSession([h.text('/lm.model')]);
   assert.match(sent.at(-1).join(''), /状态文件损坏/);
 });
 
@@ -215,12 +239,31 @@ test('ctx.lmstudio service supports direct chat, service-only mode, and isolated
   const urlA = `http://127.0.0.1:${serverA.address().port}/v1`;
   const urlB = `http://127.0.0.1:${serverB.address().port}/v1`;
 
+  const desktopDir = path.join(root, 'desktop-presets');
+  fs.mkdirSync(desktopDir);
+  fs.writeFileSync(path.join(desktopDir, 'desk.preset.json'), JSON.stringify({
+    name: 'Desk',
+    operation: { fields: [{ key: 'llm.prediction.systemPrompt', value: 'Desk prompt' }] },
+  }));
+
   const app = new App();
   app.baseDir = root;
-  app.plugin(plugin, { baseUrl: urlA, apiKey: 'secret-a', enableCommands: false });
+  app.plugin(plugin, {
+    baseUrl: urlA,
+    apiKey: 'secret-a',
+    presetsDir: desktopDir,
+    defaultPreset: 'lmstudio/Desk',
+    enableCommands: false,
+  });
   await app.start();
   try {
     assert.equal(app.$commander.get('lm'), undefined, 'enableCommands: false should not register /lm');
+    assert.equal(app.lmstudio.config.baseUrl, urlA);
+    assert.equal(app.lmstudio.config.defaultPreset, 'lmstudio/Desk');
+    assert.equal('apiKey' in app.lmstudio.config, false, 'apiKey must not leak on service config');
+    assert.deepEqual(app.lmstudio.presets.listDesktop(), ['lmstudio/Desk']);
+    assert.equal(app.lmstudio.presets.readDesktop('lmstudio/Desk').prompt, 'Desk prompt');
+
     const reply = await app.lmstudio.chat({ input: 'hello' });
     assert.deepEqual(reply, { text: 'service-ok', truncated: false, model: 'm1' });
 

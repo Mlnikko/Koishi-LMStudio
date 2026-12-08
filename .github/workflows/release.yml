@@ -15,8 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         node-version: [20, 22]
-    runs-on: ubuntu-latest
+        exclude:
+          - os: windows-latest
+            node-version: 20
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,14 +30,17 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
-      - if: matrix.node-version == 22 && startsWith(github.ref, 'refs/tags/')
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22 && startsWith(github.ref, 'refs/tags/')
         name: Check release tag
         run: |
-          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          test "$GITHUB_REF_NAME" = "v$PKG_VERSION"
+          test "$LOCK_VERSION" = "$PKG_VERSION"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
       - run: npm test
-      - if: matrix.node-version == 22
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         name: Pack and start in an isolated Koishi instance
         run: |
           mkdir "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
@@ -48,37 +55,27 @@ jobs:
             const app = new App();
             const fork = app.plugin(require('koishi-plugin-lmstudio'), {});
             await app.start();
-            try { assert.ok(fork.isActive); assert.ifError(fork.runtime.error); }
+            try {
+              assert.ok(fork.isActive);
+              assert.ifError(fork.runtime.error);
+              assert.equal(typeof app.lmstudio?.chat, 'function');
+              assert.equal(typeof app.lmstudio?.presets?.listDesktop, 'function');
+              assert.equal(app.lmstudio?.config?.baseUrl, 'http://127.0.0.1:1234/v1');
+              assert.equal('apiKey' in app.lmstudio.config, false);
+            }
             finally { await app.stop(); }
           })().catch(err => { console.error(err); process.exitCode = 1; });
           NODE
-      - if: matrix.node-version == 22
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lmstudio-package
           path: ${{ runner.temp }}/package/*.tgz
           if-no-files-found: error
 
-  github-release:
+  npm-publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: test-and-pack
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: lmstudio-package
-      - name: Publish installable release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
-          fi
-
-  npm-publish:
-    needs: github-release
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -101,3 +98,21 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: npm-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lmstudio-package
+      - name: Publish installable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi

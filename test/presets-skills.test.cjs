@@ -46,6 +46,14 @@ test('desktop presets map checked/unchecked sampler fields and validate paramete
 
   fs.writeFileSync(path.join(dir, 'dup.preset.json'), JSON.stringify({ name: 'Creative', operation: { fields: [] } }));
   assert.throws(() => readDesktopPreset('lmstudio/Creative', dir), /多个同名/);
+
+  fs.unlinkSync(path.join(dir, 'dup.preset.json'));
+  assert.equal(readDesktopPreset('lmstudio/Creative', dir).prompt, 'Be concise.');
+  fs.writeFileSync(path.join(dir, 'sample.preset.json'), JSON.stringify({
+    name: 'Creative',
+    operation: { fields: [{ key: 'llm.prediction.systemPrompt', value: 'Updated prompt' }] },
+  }));
+  assert.equal(readDesktopPreset('lmstudio/Creative', dir).prompt, 'Updated prompt');
 });
 
 test('Presets lists markdown and desktop presets, reads UTF-8 files, and rejects symlinks', t => {

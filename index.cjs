@@ -5,7 +5,7 @@ const path = require('node:path');
 const { Schema } = require('koishi');
 const { normalizeBaseUrl } = require('./lib/api.cjs');
 const { LMStudioClient } = require('./lib/chat.cjs');
-const { Presets } = require('./lib/presets.cjs');
+const { Presets, readDesktopPresets, readDesktopPreset } = require('./lib/presets.cjs');
 const { Skills } = require('./lib/skills.cjs');
 const { registerCommands } = require('./lib/commands.cjs');
 
@@ -46,7 +46,9 @@ exports.createClient = createClient;
 
 exports.apply = (ctx, config = {}) => {
   const root = resolveDir(ctx.baseDir, config.dataDir || 'data/lmstudio-plugin');
+  const desktopPresetsDir = config.presetsDir ? resolveDir(ctx.baseDir, config.presetsDir) : '';
   const client = createClient({ ...config, root });
+  const presets = new Presets(path.join(root, 'presets'), desktopPresetsDir, { createDir: config.enableCommands !== false });
   const lifetime = new AbortController();
   ctx.on('dispose', () => lifetime.abort());
 
@@ -57,8 +59,31 @@ exports.apply = (ctx, config = {}) => {
     clearHistory: (conversation, model) => target.clearHistory(conversation, model),
   });
 
+  const serviceConfig = Object.freeze({
+    baseUrl: client.baseUrl,
+    model: client.model,
+    defaultPreset: config.defaultPreset || '',
+    presetsDir: desktopPresetsDir,
+    maxTokens: client.maxTokens,
+    historyTurns: client.history.historyTurns,
+    historyChars: client.history.historyChars,
+    historyImages: client.historyImages,
+    historyImageBytes: client.historyImageBytes,
+    maxImageBytes: client.maxImageBytes,
+    timeoutMs: client.timeoutMs,
+  });
+
+  const presetService = Object.freeze({
+    list: () => presets.list(),
+    read: name => presets.read(name),
+    listDesktop: () => readDesktopPresets(desktopPresetsDir).map(preset => preset.name),
+    readDesktop: name => readDesktopPreset(name, desktopPresetsDir),
+  });
+
   ctx.set('lmstudio', {
     ...wrap(client),
+    config: serviceConfig,
+    presets: presetService,
     createClient(options = {}) {
       const defined = Object.fromEntries(Object.entries(options || {}).filter(([, value]) => value !== undefined));
       const settings = { ...config, root, ...defined };
@@ -72,6 +97,5 @@ exports.apply = (ctx, config = {}) => {
   if (config.enableCommands === false) return;
   const skillsDir = config.skillsDir ? resolveDir(ctx.baseDir, config.skillsDir) : path.join(root, 'skills');
   if (!config.skillsDir) fs.mkdirSync(skillsDir, { recursive: true, mode: 0o700 });
-  const presets = new Presets(path.join(root, 'presets'), config.presetsDir ? resolveDir(ctx.baseDir, config.presetsDir) : '');
   registerCommands(ctx, { config, client, root, presets, skills: new Skills(skillsDir) });
 };

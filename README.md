@@ -98,7 +98,9 @@ const models = await custom.models();
 - `ctx.lmstudio.models(signal?)`：获取可用聊天模型列表。
 - `ctx.lmstudio.resolveModel(selected?, signal?)`：校验或解析默认模型。
 - `ctx.lmstudio.chat(request)`：执行单轮无状态或带 `conversation` 的持久化多轮对话，返回 `{ text, truncated, model }`。
-- `ctx.lmstudio.clearHistory(conversation, model?)`：清理指定会话历史与关联图片。
+- `ctx.lmstudio.clearHistory(conversation, model?)`：清理指定会话历史与关联图片（并发安全，不与进行中对话竞态）。
+- `ctx.lmstudio.config`：只读有效配置元数据（不含 `apiKey`），供下游插件直接读取模型、预设与预算配置。
+- `ctx.lmstudio.presets`：只读预设访问器（`list()`、`read(name)`、`listDesktop()`、`readDesktop(name)`），供下游插件直接复用本机预设。
 - `ctx.lmstudio.createClient(options?)`：创建绑定插件生命周期（`dispose` 时自动取消请求）的客户端实例。
 
 ## 模块结构
@@ -115,8 +117,8 @@ const models = await custom.models();
 
 ## 安全边界
 
-- **防 SSRF 与格式校验**：远端图片请求在每次 DNS 解析与重定向前拦截私有/回环/链路本地（含带 Zone ID 的 IPv6）/保留地址，并固定校验后的解析 IP 连接；仅接受 PNG、JPEG、GIF、WebP，拒绝 SVG 与符号链接。
-- **体积与长度保护**：HTTP 响应体上限 1 MiB JSON，最终回复上限 65,536 字符；超出预算时按整轮问答淘汰并清理无引用图片。
+- **防 SSRF 与格式校验**：远端图片请求在每次 DNS 解析与重定向前拦截私有/回环/链路本地（含带 Zone ID、短前缀 `0000::/8`、ORCHID 等非公网 IPv6）/保留地址，并固定校验后的解析 IP 连接；仅接受 PNG、JPEG、GIF、WebP，拒绝 SVG 与符号链接。
+- **体积与长度保护**：聊天响应体上限 1 MiB JSON（模型列表 4 MiB），最终回复上限 65,536 字符；超出预算时按整轮问答淘汰并清理无引用图片。
 
 ## 开发与发布
 

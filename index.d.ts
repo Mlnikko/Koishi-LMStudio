@@ -118,8 +118,31 @@ export interface LMStudioClient {
   clearHistory(conversation: string | readonly unknown[], model?: string): void;
 }
 
+export interface LMStudioServiceConfig {
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly defaultPreset: string;
+  readonly presetsDir: string;
+  readonly maxTokens: number;
+  readonly historyTurns: number;
+  readonly historyChars: number;
+  readonly historyImages: number;
+  readonly historyImageBytes: number;
+  readonly maxImageBytes: number;
+  readonly timeoutMs: number;
+}
+
+export interface LMStudioPresetService {
+  list(): string[];
+  read(name: string): Preset;
+  listDesktop(): string[];
+  readDesktop(name: string): Preset;
+}
+
 /** Public Koishi `lmstudio` service exposed via `ctx.lmstudio`. */
 export interface LMStudioService extends LMStudioClient {
+  readonly config: LMStudioServiceConfig;
+  readonly presets: LMStudioPresetService;
   createClient(options?: ClientOptions): LMStudioClient;
 }
 

@@ -245,11 +245,12 @@ test('multimodal history preserves order and pixels, caches within a request, ch
   assert.doesNotMatch(fs.readFileSync(saved.file, 'utf8'), /base64/);
   assert.equal(fs.readdirSync(saved.assets).length, 2);
 
-  // Send same image twice in history and verify single disk read per request.
+  // Send same image twice in history and verify single disk read per request & vision capability cache.
   await client.chat(req({ input: [{ type: 'image', bytes: left }] }));
   const readSpy = t.mock.method(client.history, 'readAsset');
   await client.chat(req({ input: '再描述一次' }));
   assert.equal(readSpy.mock.calls.length, 2, 'unique assets are read once each per request');
+  assert.equal(requests.filter(r => r.url === '/api/v1/models').length, 1, 'positive vision capability is cached');
 
   // Tampering, missing asset, and symlink detection.
   const firstAsset = path.join(saved.assets, saved.turns[0].input[1].asset);
@@ -315,4 +316,33 @@ test('concurrent chats on the same conversation serialize cleanly and corrupt hi
   fs.mkdirSync(path.dirname(loc.file), { recursive: true });
   fs.writeFileSync(loc.file, '{broken');
   await assert.rejects(client.chat(req({ conversation: ['alice', 'bad'] })), err => err.code === 'lmstudio_history');
+});
+
+test('clearHistory during an in-flight chat prevents stale history resurrection', async t => {
+  let entered;
+  const firstEntered = new Promise(resolve => { entered = resolve; });
+  let release;
+  const firstHold = new Promise(resolve => { release = resolve; });
+  let call = 0;
+  const { baseUrl, client, req, requests } = await fixture(t, (_req, res) => {
+    call++;
+    if (call === 1) {
+      entered();
+      return firstHold.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '旧回复' }, finish_reason: 'stop' }] })));
+    }
+    res.end(JSON.stringify({ choices: [{ message: { content: '新回复' }, finish_reason: 'stop' }] }));
+  });
+
+  const first = client.chat(req({ conversation: ['alice', 'race'], input: '旧问题' }));
+  await firstEntered;
+  client.clearHistory(['alice', 'race'], 'local-chat');
+  const second = client.chat(req({ conversation: ['alice', 'race'], input: '新问题' }));
+  release();
+  await first;
+  await second;
+
+  const history = client.history.load([baseUrl, ['alice', 'race'], 'local-chat']).turns;
+  assert.equal(history.length, 1);
+  assert.equal(history[0].user, '新问题');
+  assert.deepEqual(chats(requests)[1].body.messages, [{ role: 'user', content: '新问题' }]);
 });
