@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Schema } = require('koishi');
+const { Context, Schema } = require('koishi');
 const { normalizeBaseUrl } = require('./lib/api.cjs');
 const { LMStudioClient } = require('./lib/chat.cjs');
 const { Presets, readDesktopPresets, readDesktopPreset } = require('./lib/presets.cjs');
@@ -80,7 +80,7 @@ exports.apply = (ctx, config = {}) => {
     readDesktop: name => readDesktopPreset(name, desktopPresetsDir),
   });
 
-  ctx.set('lmstudio', {
+  const service = {
     ...wrap(client),
     config: serviceConfig,
     presets: presetService,
@@ -92,7 +92,9 @@ exports.apply = (ctx, config = {}) => {
       }
       return wrap(createClient(settings));
     },
-  });
+  };
+  Object.defineProperty(service, Context.current, { value: ctx, enumerable: false });
+  ctx.set('lmstudio', service);
 
   if (config.enableCommands === false) return;
   const skillsDir = config.skillsDir ? resolveDir(ctx.baseDir, config.skillsDir) : path.join(root, 'skills');

@@ -248,7 +248,7 @@ test('ctx.lmstudio service supports direct chat, service-only mode, and isolated
 
   const app = new App();
   app.baseDir = root;
-  app.plugin(plugin, {
+  const fork = app.plugin(plugin, {
     baseUrl: urlA,
     apiKey: 'secret-a',
     presetsDir: desktopDir,
@@ -257,6 +257,10 @@ test('ctx.lmstudio service supports direct chat, service-only mode, and isolated
   });
   await app.start();
   try {
+    const { Context } = require('koishi');
+    const owner = Reflect.getOwnPropertyDescriptor(app.get('lmstudio'), Context.current)?.value;
+    assert.equal(owner?.scope?.uid, fork.runtime.uid);
+    assert.equal(Object.keys(app.get('lmstudio')).includes(Context.current), false);
     assert.equal(app.$commander.get('lm'), undefined, 'enableCommands: false should not register /lm');
     assert.equal(app.lmstudio.config.baseUrl, urlA);
     assert.equal(app.lmstudio.config.defaultPreset, 'lmstudio/Desk');
