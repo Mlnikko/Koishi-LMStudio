@@ -3,3 +3,4 @@ dist/
 data/
 *.tgz
 .DS_Store
+/.ts-graph/

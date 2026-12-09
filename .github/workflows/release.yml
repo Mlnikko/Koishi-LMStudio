@@ -35,22 +35,24 @@ jobs:
         run: |
           PKG_VERSION="$(node -p "require('./package.json').version")"
           LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT_VERSION="$(node -p "require('./package-lock.json').packages[''].version")"
           test "$GITHUB_REF_NAME" = "v$PKG_VERSION"
           test "$LOCK_VERSION" = "$PKG_VERSION"
+          test "$LOCK_ROOT_VERSION" = "$PKG_VERSION"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
       - run: npm test
       - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         name: Pack and start in an isolated Koishi instance
         run: |
-          mkdir "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
+          mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
           cd "$RUNNER_TEMP/smoke"
           npm init --yes >/dev/null
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
           node --input-type=commonjs <<'NODE'
           const assert = require('node:assert/strict');
-          const { App } = require('koishi');
+          const { App, Context } = require('koishi');
           (async () => {
             const app = new App();
             const fork = app.plugin(require('koishi-plugin-lmstudio'), {});
@@ -60,6 +62,7 @@ jobs:
               assert.ifError(fork.runtime.error);
               assert.equal(typeof app.lmstudio?.chat, 'function');
               assert.equal(typeof app.lmstudio?.presets?.listDesktop, 'function');
+              assert.ok(Reflect.getOwnPropertyDescriptor(app.get('lmstudio'), Context.current)?.value);
               assert.equal(app.lmstudio?.config?.baseUrl, 'http://127.0.0.1:1234/v1');
               assert.equal('apiKey' in app.lmstudio.config, false);
             }
