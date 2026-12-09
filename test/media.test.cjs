@@ -34,6 +34,23 @@ test('fetchImage decodes inline data and base64 payloads directly into memory', 
   await assert.rejects(fetchImage('file:///etc/passwd'), err => err.code === 'image_invalid');
 });
 
+test('fetchImage joins binary chunks at the exact size limit', async () => {
+  const png = visionPng({ width: 16, height: 16 });
+  const bytes = new Uint8Array(png);
+  const result = await fetchImage('https://public.example/image.png', {
+    maxBytes: png.length,
+    lookup: async () => [{ address: '93.184.216.34' }],
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(png.subarray(0, 4));
+        controller.enqueue(bytes.subarray(4));
+        controller.close();
+      },
+    })),
+  });
+  assert.deepEqual(result.bytes, png);
+});
+
 test('fetchImage blocks SSRF targets including private DNS, redirects, and zoned IPv6', async t => {
   const png = visionPng({ width: 16, height: 16 });
 

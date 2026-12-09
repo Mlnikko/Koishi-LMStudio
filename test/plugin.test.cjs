@@ -12,14 +12,22 @@ const { visionPng } = require('./vision-fixture.cjs');
 test('standalone Koishi routes scoped commands, multimodal history, presets, skills and resets', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'koishi-standalone-lm-'));
   const requests = [];
+  const routes = [];
+  let models = ['model-a', 'model-b'];
+  let rejection;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'model-a' }, { id: 'model-b' }] }));
+    routes.push(req.url);
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
     if (req.url === '/api/v1/models') return res.end(JSON.stringify({ models: [{ key: 'model-a', capabilities: { vision: true } }] }));
     assert.equal(req.url, '/v1/chat/completions');
     requests.push(JSON.parse(Buffer.concat(chunks)));
+    if (rejection) {
+      res.statusCode = 400;
+      return res.end(JSON.stringify({ error: { message: rejection } }));
+    }
     res.end(JSON.stringify({ choices: [{ message: { content: '收到 <at id="fixture"/>' } }] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -37,6 +45,7 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
   app.plugin(ctx => { bot = new TestBot(ctx, {}, 'qq'); bot.user = { id: 'bot' }; });
   const config = {
     dataDir: 'local',
+    model: 'model-b',
     baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
     allowedUsers: ['alice'],
     groupChat: true,
@@ -66,6 +75,7 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
   await send('/lm.models');
   assert.match(sent.at(-1)?.join('') || '', /model-a\nmodel-b/);
   await send('/lm.model model-a');
+  assert.deepEqual(routes.splice(0), ['/v1/models', '/v1/models']);
   fs.writeFileSync(path.join(root, 'local/presets/role.md'), 'use this preset');
   const skillDir = path.join(root, 'local/skills/demo');
   fs.mkdirSync(skillDir);
@@ -75,6 +85,7 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
 
   const png = visionPng({ width: 16, height: 16 }).toString('base64');
   await send('/lm <img src="data:image/png;base64,' + png + '"/> 第一轮');
+  assert.deepEqual(routes, ['/api/v1/models', '/v1/chat/completions']);
   assert.equal(requests.length, 1);
   assert.match(requests[0].messages[0].content, /use this preset[\s\S]*use this skill/);
   assert.equal(requests[0].messages[1].content[0].type, 'image_url');
@@ -94,10 +105,24 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
   await send('/lm ambient', { direct: false });
   assert.equal(requests.length, 3);
 
-  await send('<at id="bot"/> /lm.model model-b', { direct: false });
+  routes.length = 0;
   await send('<at id="bot"/> /lm 群聊', { direct: false });
   assert.equal(requests[3].model, 'model-b');
   assert.equal(requests[3].messages.length, 1);
+  assert.deepEqual(routes.splice(0), ['/v1/chat/completions']);
+
+  await send('<at id="bot"/> /lm.model model-b', { direct: false });
+  assert.deepEqual(routes.splice(0), ['/v1/models']);
+  rejection = 'context window exceeded';
+  await send('<at id="bot"/> /lm 上下文错误', { direct: false });
+  assert.match(sent.at(-1).join(''), /context window exceeded/);
+  assert.deepEqual(routes.splice(0), ['/v1/chat/completions', '/v1/models']);
+
+  models = ['model-a'];
+  rejection = 'model unavailable';
+  await send('<at id="bot"/> /lm 模型已卸载', { direct: false });
+  assert.match(sent.at(-1).join(''), /未提供聊天模型 model-b[\s\S]*可用模型[\s\S]*model-a/);
+  assert.deepEqual(routes, ['/v1/chat/completions', '/v1/models']);
 });
 
 test('rejects non-loopback endpoints before inference', () => {
@@ -273,6 +298,17 @@ test('ctx.lmstudio service supports direct chat, service-only mode, and isolated
 
     const custom = app.lmstudio.createClient({ baseUrl: urlB });
     assert.deepEqual(await custom.models(), ['m2']);
+
+    // Passing empty baseUrl resets to default 1234 and must also clear inherited apiKey.
+    const defaultPortClient = app.lmstudio.createClient({ baseUrl: '' });
+    let capturedAuth;
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      assert.equal(url, 'http://127.0.0.1:1234/v1/models');
+      capturedAuth = init.headers.Authorization;
+      return Response.json({ data: [{ id: 'm-default' }] });
+    });
+    assert.deepEqual(await defaultPortClient.models(), ['m-default']);
+    assert.equal(capturedAuth, undefined);
   } finally {
     await app.stop();
   }

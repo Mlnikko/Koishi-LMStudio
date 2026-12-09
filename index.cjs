@@ -18,9 +18,9 @@ exports.Config = Schema.object({
   apiKey: Schema.string().role('secret').default('').description('启用 LM Studio 认证时填写。'),
   model: Schema.string().default('').description('默认使用的模型编号；留空时单模型环境自动选择。'),
   enableCommands: Schema.boolean().default(true).description('启用 /lm 系列聊天命令；关闭时仅提供 ctx.lmstudio 服务。'),
-  allowedUsers: Schema.array(Schema.string()).default([]).description('允许使用命令的账号 ID 白名单；留空或填 * 表示不限制账号。'),
+  allowedUsers: Schema.array(Schema.string().pattern(/\S/)).default([]).description('允许使用命令的账号 ID 白名单；留空或填 * 表示不限制账号。'),
   groupChat: Schema.boolean().default(false).description('允许在群内 @ 机器人使用 /lm 系列命令。'),
-  dataDir: Schema.string().default('data/lmstudio-plugin').description('会话、历史、预设与默认技能的数据目录。'),
+  dataDir: Schema.string().pattern(/\S/).default('data/lmstudio-plugin').description('会话、历史、预设与默认技能的数据目录。'),
   presetsDir: Schema.string().default('').description('可选的 LM Studio 桌面 *.preset.json 目录。'),
   defaultPreset: Schema.string().default('').description('默认采用的预设名称。'),
   skillsDir: Schema.string().default('').description('可选的本地 SKILL.md 技能目录。'),
@@ -87,7 +87,7 @@ exports.apply = (ctx, config = {}) => {
     createClient(options = {}) {
       const defined = Object.fromEntries(Object.entries(options || {}).filter(([, value]) => value !== undefined));
       const settings = { ...config, root, ...defined };
-      if (defined.baseUrl && normalizeBaseUrl(defined.baseUrl) !== client.baseUrl && !Object.hasOwn(defined, 'apiKey')) {
+      if (normalizeBaseUrl(settings.baseUrl) !== client.baseUrl && !Object.hasOwn(defined, 'apiKey')) {
         settings.apiKey = '';
       }
       return wrap(createClient(settings));

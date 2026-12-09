@@ -39,6 +39,8 @@ test('desktop presets map checked/unchecked sampler fields and validate paramete
     prompt: 'Be concise.',
     request: { temperature: 0.7, top_p: 1, repeat_penalty: 1, stop: ['END'] },
   });
+  preset.request.stop.push('LOCAL');
+  assert.deepEqual(readDesktopPreset('lmstudio/Creative', dir).request.stop, ['END']);
 
   assert.throws(() => validatePredictionRequest({ temperature: 3 }), /temperature/);
   assert.throws(() => validatePredictionRequest({ extra: 1 }), /未知请求参数/);
