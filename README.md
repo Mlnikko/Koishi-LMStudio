@@ -98,7 +98,8 @@ const models = await custom.models();
 - `ctx.lmstudio.models(signal?)`：获取可用聊天模型列表。
 - `ctx.lmstudio.resolveModel(selected?, signal?)`：校验或解析默认模型。
 - `ctx.lmstudio.chat(request)`：执行单轮无状态或带 `conversation` 的持久化多轮对话，返回 `{ text, truncated, model }`。
-- `ctx.lmstudio.clearHistory(conversation, model?)`：清理指定会话历史与关联图片（并发安全，不与进行中对话竞态）。
+- `ctx.lmstudio.clearHistory(conversation, model?)` 清理指定会话在该服务地址下的历史与图片。省略模型时使用客户端默认模型。客户端采用自动选模时，会根据已保存的会话记录清理各模型的历史。如果历史文件损坏，请显式传入对应的模型编号。
+  同一 Node.js 进程内，清理前已发起的请求仍可返回回复，清理范围内的旧请求不会写回历史。
 - `ctx.lmstudio.config`：只读有效配置元数据（不含 `apiKey`），供下游插件直接读取模型、预设与预算配置。
 - `ctx.lmstudio.presets`：只读预设访问器（`list()`、`read(name)`、`listDesktop()`、`readDesktop(name)`），供下游插件直接复用本机预设。
 - `ctx.lmstudio.createClient(options?)`：创建绑定插件生命周期（`dispose` 时自动取消请求）的客户端实例。

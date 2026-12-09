@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -52,6 +53,12 @@ async function fixture(t, handler, options = {}) {
 
 const chats = requests => requests.filter(r => r.url === '/v1/chat/completions');
 
+function gate() {
+  let open;
+  const promise = new Promise(resolve => { open = resolve; });
+  return { open, promise };
+}
+
 test('plain text without presets or skills must fit the local context budget', async t => {
   const { client, req, requests } = await fixture(t, null, { historyChars: 1500 });
   await assert.rejects(client.chat(req({ input: 'x'.repeat(1800) })), err => err.code === 'lmstudio_context');
@@ -91,6 +98,13 @@ test('history persists across restart, isolates conversations/models, replays id
   const first = await client.chat(req({ id: 'msg-1' }));
   assert.deepEqual(first, { text: '本地回复', truncated: false, model: 'local-chat' });
 
+  const { file } = client.history.location([baseUrl, req().conversation, first.model]);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(Object.hasOwn(saved.turns[0], 'input'), false);
+  // Older v1 records stored a redundant text segment next to the user string.
+  saved.turns[0].input = [{ type: 'text', text: saved.turns[0].user }];
+  fs.writeFileSync(file, JSON.stringify(saved));
+
   const rebooted = new LMStudioClient({ root, baseUrl, apiKey: 'local-secret', model: 'local-chat' });
   await rebooted.chat(req({ id: 'msg-2', input: '暗号是什么？' }));
   assert.deepEqual(chats(requests)[1].body.messages, [
@@ -117,6 +131,62 @@ test('history persists across restart, isolates conversations/models, replays id
   rebooted.clearHistory(['alice', 'topic-1'], 'local-chat');
   await rebooted.chat(req({ id: 'msg-3', input: '清空后的新消息' }));
   assert.equal(chats(requests).at(-1).body.messages.length, 1);
+});
+
+test('clearHistory scopes explicit and configured models and clears every persisted model in auto mode', async t => {
+  const { root, baseUrl, client, req } = await fixture(t, null, { model: '' });
+  const topic = req().conversation;
+  const sibling = ['bob', 'topic-1'];
+  const location = (model, conversation = topic) => client.history.location([baseUrl, conversation, model]);
+  const selected = (await client.chat(req())).model;
+  const selectedFile = location(selected).file;
+  const otherFile = location('other-model').file;
+  await client.chat(req({ model: 'other-model' }));
+  await client.chat(req({ conversation: sibling }));
+
+  const configured = new LMStudioClient({ root, baseUrl, model: selected });
+  configured.clearHistory(topic, 'other-model');
+  assert.equal(fs.existsSync(selectedFile), true);
+  assert.equal(fs.existsSync(otherFile), false);
+
+  await client.chat(req({ model: 'other-model' }));
+  configured.clearHistory(topic);
+  assert.equal(fs.existsSync(selectedFile), false);
+  assert.equal(fs.existsSync(otherFile), true);
+
+  const image = { type: 'image', bytes: visionPng({ width: 16, height: 16 }) };
+  await client.chat(req({ input: [image] }));
+  // Run in a fresh process so cleanup cannot rely on a process-wide model registry.
+  execFileSync(process.execPath, ['-e', `
+    const { LMStudioClient } = require('./lib/chat.cjs');
+    const [root, baseUrl, topic] = process.argv.slice(1);
+    new LMStudioClient({ root, baseUrl }).clearHistory(JSON.parse(topic));
+  `, root, baseUrl, JSON.stringify(topic)], { cwd: path.join(__dirname, '..') });
+  assert.equal(fs.existsSync(selectedFile), false);
+  assert.equal(fs.existsSync(location(selected).assets), false);
+  assert.equal(fs.existsSync(otherFile), false);
+  assert.equal(fs.existsSync(location(selected, sibling).file), true);
+});
+
+test('a failed image cleanup hides old turns and can be retried without a model', async t => {
+  const { root, baseUrl, client, req } = await fixture(t);
+  const { conversation } = req();
+  const bytes = visionPng({ width: 16, height: 16 });
+  const { model } = await client.chat(req({ input: [{ type: 'image', bytes }] }));
+  const identity = [baseUrl, conversation, model];
+  const { assets } = client.history.location(identity);
+  const remove = fs.rmSync;
+  const blocked = t.mock.method(fs, 'rmSync', (file, options) => {
+    if (file === assets) throw Object.assign(Error('image directory is busy'), { code: 'EACCES' });
+    return remove(file, options);
+  });
+  assert.throws(() => client.clearHistory(conversation), { code: 'EACCES' });
+  blocked.mock.restore();
+  assert.deepEqual(client.history.load(identity).turns, []);
+  assert.equal(fs.readdirSync(assets).length, 1);
+
+  new LMStudioClient({ root, baseUrl }).clearHistory(conversation);
+  assert.deepEqual(fs.readdirSync(path.dirname(assets)), []);
 });
 
 test('history budget drops whole pairs by turns and char limits', async t => {
@@ -286,31 +356,41 @@ test('multimodal history preserves order and pixels, caches within a request, ch
   );
 });
 
-test('concurrent chats on the same conversation serialize cleanly and corrupt history files fail safely', async t => {
+test('queued cancellation preserves order across clients and corrupt histories fail safely', { timeout: 5000 }, async t => {
   let count = 0;
-  let releaseFirst;
-  const firstEntered = new Promise(resolve => { releaseFirst = resolve; });
-  let finishFirst;
-  const holdFirst = new Promise(resolve => { finishFirst = resolve; });
-  const { baseUrl, client, req, requests } = await fixture(t, (_req, res) => {
+  const firstEntered = gate();
+  const finishFirst = gate();
+  const { root, baseUrl, req, requests } = await fixture(t, (_req, res) => {
     const idx = ++count;
     if (idx === 1) {
-      releaseFirst();
-      return holdFirst.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '回复1' }, finish_reason: 'stop' }] })));
+      firstEntered.open();
+      return finishFirst.promise.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '回复1' }, finish_reason: 'stop' }] })));
     }
     res.end(JSON.stringify({ choices: [{ message: { content: `回复${idx}` }, finish_reason: 'stop' }] }));
   });
 
+  const parent = path.join(root, 'store');
+  const alias = path.join(root, 'linked-store');
+  fs.mkdirSync(parent);
+  fs.symlinkSync(parent, alias, 'junction');
+  const client = new LMStudioClient({ root: path.join(parent, 'data'), baseUrl, model: 'local-chat' });
+  const peer = new LMStudioClient({ root: path.join(alias, 'data'), baseUrl, model: 'local-chat' });
   const p1 = client.chat(req({ input: '问题1' }));
-  await firstEntered;
+  await firstEntered.promise;
+  const controller = new AbortController();
+  const skipped = client.chat(req({ input: '已取消', signal: controller.signal }));
+  controller.abort();
+  await assert.rejects(skipped, err => err.code === 'cancelled');
+
   const p2 = client.chat(req({ input: '问题2' }));
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(chats(requests).length, 1);
-  finishFirst();
-  const [r1, r2] = await Promise.all([p1, p2]);
-  assert.equal(r1.text, '回复1');
-  assert.equal(r2.text, '回复2');
-  assert.deepEqual(chats(requests)[1].body.messages.map(m => m.content), ['问题1', '回复1', '问题2']);
+  const p3 = peer.chat(req({ input: '问题3' }));
+  finishFirst.open();
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(chats(requests).map(r => r.body.messages.map(m => m.content)), [
+    ['问题1'],
+    ['问题1', '回复1', '问题2'],
+    ['问题1', '回复1', '问题2', '回复2', '问题3'],
+  ]);
 
   const loc = client.history.location([baseUrl, ['alice', 'bad'], 'local-chat']);
   fs.mkdirSync(path.dirname(loc.file), { recursive: true });
@@ -318,26 +398,25 @@ test('concurrent chats on the same conversation serialize cleanly and corrupt hi
   await assert.rejects(client.chat(req({ conversation: ['alice', 'bad'] })), err => err.code === 'lmstudio_history');
 });
 
-test('clearHistory during an in-flight chat prevents stale history resurrection', async t => {
-  let entered;
-  const firstEntered = new Promise(resolve => { entered = resolve; });
-  let release;
-  const firstHold = new Promise(resolve => { release = resolve; });
+test('a second client can clear an in-flight conversation before its first history file exists', async t => {
+  const firstEntered = gate();
+  const finishFirst = gate();
   let call = 0;
-  const { baseUrl, client, req, requests } = await fixture(t, (_req, res) => {
+  const { root, baseUrl, client, req, requests } = await fixture(t, (_req, res) => {
     call++;
     if (call === 1) {
-      entered();
-      return firstHold.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '旧回复' }, finish_reason: 'stop' }] })));
+      firstEntered.open();
+      return finishFirst.promise.then(() => res.end(JSON.stringify({ choices: [{ message: { content: '旧回复' }, finish_reason: 'stop' }] })));
     }
     res.end(JSON.stringify({ choices: [{ message: { content: '新回复' }, finish_reason: 'stop' }] }));
   });
 
   const first = client.chat(req({ conversation: ['alice', 'race'], input: '旧问题' }));
-  await firstEntered;
-  client.clearHistory(['alice', 'race'], 'local-chat');
+  await firstEntered.promise;
+  const peer = new LMStudioClient({ root, baseUrl });
+  peer.clearHistory(['alice', 'race']);
   const second = client.chat(req({ conversation: ['alice', 'race'], input: '新问题' }));
-  release();
+  finishFirst.open();
   await first;
   await second;
 
@@ -345,4 +424,22 @@ test('clearHistory during an in-flight chat prevents stale history resurrection'
   assert.equal(history.length, 1);
   assert.equal(history[0].user, '新问题');
   assert.deepEqual(chats(requests)[1].body.messages, [{ role: 'user', content: '新问题' }]);
+});
+
+test('clearing during model discovery discards only turns covered by that clear', async t => {
+  const { root, baseUrl, client, req } = await fixture(t, null, { model: '' });
+  const peer = new LMStudioClient({ root, baseUrl });
+  for (const target of [undefined, 'local-chat', 'other-model']) {
+    const conversation = ['alice', target || 'all'];
+    const started = gate();
+    const selected = gate();
+    client.api.resolveModel = async () => { started.open(); return selected.promise; };
+    const chat = client.chat(req({ conversation }));
+    await started.promise;
+    peer.clearHistory(conversation, target);
+    selected.open('local-chat');
+    await chat;
+    const { file } = client.history.location([baseUrl, conversation, 'local-chat']);
+    assert.equal(fs.existsSync(file), target === 'other-model', `cleared ${target || 'all models'}`);
+  }
 });

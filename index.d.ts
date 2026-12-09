@@ -115,6 +115,7 @@ export interface LMStudioClient {
   models(signal?: AbortSignal): Promise<string[]>;
   resolveModel(selected?: string, signal?: AbortSignal): Promise<string>;
   chat(request: ChatRequest): Promise<ChatReply>;
+  /** Clear this model or the client default. In auto mode, omit model to clear all models for the conversation. */
   clearHistory(conversation: string | readonly unknown[], model?: string): void;
 }
 
