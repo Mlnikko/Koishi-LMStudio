@@ -42,38 +42,46 @@ jobs:
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
       - run: npm test
-      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
-        name: Pack and start in an isolated Koishi instance
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 20
+        name: Test the minimum supported Koishi version
         run: |
-          mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
+          MIN_KOISHI="$(node -p "require('./package.json').peerDependencies.koishi.replace('^', '')")"
+          # help 2.4.6 requires Koishi >=4.18.7. Test the legacy host with a compatible help.
+          npm install --no-save --ignore-scripts --no-audit --no-fund "koishi@$MIN_KOISHI" @koishijs/plugin-help@2.4.4
+          test "$(node -p "require('koishi/package.json').version")" = "$MIN_KOISHI"
+          npm test
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        name: Pack, compile external consumers and start isolated Koishi instances
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
-          cd "$RUNNER_TEMP/smoke"
-          npm init --yes >/dev/null
-          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
-          node --input-type=commonjs <<'NODE'
-          const assert = require('node:assert/strict');
-          const { App, Context } = require('koishi');
-          (async () => {
-            const app = new App();
-            const fork = app.plugin(require('koishi-plugin-lmstudio'), {});
-            await app.start();
-            try {
-              assert.ok(fork.isActive);
-              assert.ifError(fork.runtime.error);
-              assert.equal(typeof app.lmstudio?.chat, 'function');
-              assert.equal(typeof app.lmstudio?.presets?.listDesktop, 'function');
-              assert.ok(Reflect.getOwnPropertyDescriptor(app.get('lmstudio'), Context.current)?.value);
-              assert.equal(app.lmstudio?.config?.baseUrl, 'http://127.0.0.1:1234/v1');
-              assert.equal('apiKey' in app.lmstudio.config, false);
-            }
-            finally { await app.stop(); }
-          })().catch(err => { console.error(err); process.exitCode = 1; });
-          NODE
+          VERSION="$(node -p "require('./package.json').version")"
+          tar -xOf "$RUNNER_TEMP/package/koishi-plugin-lmstudio-$VERSION.tgz" package/CHANGELOG.md |
+            awk -v version="$VERSION" '/^## / { show = ($0 == "## " version); next } show' > "$RUNNER_TEMP/package/release-notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/package/release-notes.md"
+          KOISHI="$(node -p "require('./package.json').devDependencies.koishi")"
+          for strategy in hoisted nested; do
+            project="$RUNNER_TEMP/smoke-$strategy"
+            mkdir -p "$project"
+            cp test/consumer/{consumer.ts,smoke.cjs} "$project/"
+            (
+              cd "$project"
+              npm init --yes >/dev/null
+              npm install --install-strategy="$strategy" --ignore-scripts --no-audit --no-fund \
+                "$RUNNER_TEMP"/package/*.tgz "koishi@$KOISHI" typescript@6.0.3 @types/node@22.20.8
+              node smoke.cjs
+              awk '/^```ts$/ { copy = 1; next } /^```$/ { copy = 0 } copy' node_modules/koishi-plugin-lmstudio/README.md > readme.ts
+              test -s readme.ts
+              ./node_modules/.bin/tsc --strict --skipLibCheck --noEmit --module nodenext \
+                --target es2022 --types node consumer.ts readme.ts
+            )
+          done
       - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lmstudio-package
-          path: ${{ runner.temp }}/package/*.tgz
+          path: ${{ runner.temp }}/package/
           if-no-files-found: error
 
   npm-publish:
@@ -93,12 +101,25 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - run: npm install --global npm@11.21.2 --ignore-scripts --no-audit --no-fund
-      - name: Publish to npm if not already published
+      - name: Publish a new npm version or verify the existing tarball
+        shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if ! npm view "koishi-plugin-lmstudio@$VERSION" version >/dev/null 2>&1; then
-            npm publish ./*.tgz --access public --ignore-scripts
-          fi
+          TARBALL="koishi-plugin-lmstudio-$VERSION.tgz"
+          test -f "$TARBALL"
+          STATUS="$(curl -sS --retry 2 --max-time 30 -o "$RUNNER_TEMP/version.json" -w '%{http_code}' \
+            "https://registry.npmjs.org/koishi-plugin-lmstudio/$VERSION")"
+          case "$STATUS" in
+            404) npm publish "./$TARBALL" --access public --ignore-scripts ;;
+            200)
+              EXPECTED="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+              ACTUAL="$(jq -er '.dist.integrity' "$RUNNER_TEMP/version.json")"
+              if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+                echo "::error::The published npm version has different contents."
+                exit 1
+              fi ;;
+            *) echo "::error::npm registry returned HTTP $STATUS"; exit 1 ;;
+          esac
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -112,10 +133,20 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: lmstudio-package
-      - name: Publish installable release
+      - name: Create a release if missing and verify the public asset
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          TARBALL="koishi-plugin-lmstudio-${GITHUB_REF_NAME#v}.tgz"
+          DRAFT="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag) | .draft')"
+          if [[ -z "$DRAFT" ]]; then
+            gh release create "$GITHUB_REF_NAME" "$TARBALL" --verify-tag --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+          elif [[ "$DRAFT" != false ]]; then
+            echo "::error::Check the existing draft release before retrying."
+            exit 1
           fi
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$TARBALL" --dir "$RUNNER_TEMP/verified-release"
+          cmp "$TARBALL" "$RUNNER_TEMP/verified-release/$TARBALL"

@@ -12,15 +12,17 @@ export interface Config {
   model?: string;
   /** Enable `/lm` chat commands; set `false` to expose only the `ctx.lmstudio` service. */
   enableCommands?: boolean;
-  /** User IDs permitted to invoke `/lm` commands; empty or `*` allows all users. */
+  /** Raw user IDs across platforms. A literal * or two empty lists allows all users. */
   allowedUsers?: string[];
-  /** Allow invoking `/lm` commands in groups when mentioning the bot. */
+  /** Platform-qualified user IDs (platform:userId). A match in either list grants access. */
+  allowedUids?: string[];
+  /** Require an explicit bot mention to invoke commands in groups when enabled. */
   groupChat?: boolean;
   /** Data directory for sessions, histories, presets, and default skills. */
   dataDir?: string;
   /** Optional LM Studio desktop `*.preset.json` directory. */
   presetsDir?: string;
-  /** Default preset name applied when a conversation has not chosen one. */
+  /** Command default. Service callers pass a preset explicitly in ChatRequest. */
   defaultPreset?: string;
   /** Optional directory containing `<name>/SKILL.md` folders. */
   skillsDir?: string;
@@ -71,11 +73,11 @@ export interface Skill {
 }
 
 export interface ChatRequest {
-  /** Optional turn ID for idempotent replay of an already committed turn. */
+  /** Replay a committed turn while it is retained in the same conversation and model. */
   id?: string;
-  /** Conversation key for persistent multi-turn history; omit for stateless chat. */
+  /** Stable string or JSON-compatible array for persistence. Omit for stateless chat. */
   conversation?: string | readonly unknown[];
-  /** Explicit model ID; falls back to client default or single loaded model. */
+  /** Explicit model ID; falls back to the client default or single visible chat model. */
   model?: string;
   /** Plain text prompt or ordered text/image segments. */
   input: string | InputSegment[];
@@ -87,12 +89,15 @@ export interface ChatRequest {
   skill?: Skill;
   /** Optional AbortSignal to cancel the request. */
   signal?: AbortSignal;
-  /** Optional per-request timeout override in milliseconds. */
+  /** Optional per-request timeout in milliseconds (1–2147483647). */
   timeoutMs?: number;
 }
 
 export interface ChatReply {
+  /** Display text, including a notice when generation reached its limit. */
   text: string;
+  /** Unformatted output for truncated replies. Use rawText ?? text for machine processing. */
+  rawText?: string;
   truncated: boolean;
   model: string;
 }
@@ -153,7 +158,7 @@ export function createClient(options?: ClientOptions): LMStudioClient;
 /** Koishi plugin entry point. */
 export function apply(ctx: Context, config?: Config): void;
 
-declare module '@koishijs/core' {
+declare module 'koishi' {
   interface Context {
     lmstudio: LMStudioService;
   }

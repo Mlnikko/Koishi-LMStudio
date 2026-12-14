@@ -6,7 +6,9 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { Config, createClient } = require('..');
 const { LMStudioClient } = require('../lib/chat.cjs');
+const { LIMITS } = require('../lib/limits.cjs');
 const { parseSkill, skillContext } = require('../lib/skills.cjs');
 const { Presets } = require('../lib/presets.cjs');
 const { visionPng } = require('./vision-fixture.cjs');
@@ -58,6 +60,29 @@ function gate() {
   const promise = new Promise(resolve => { open = resolve; });
   return { open, promise };
 }
+
+test('standalone clients enforce Koishi numeric limits and validate request timeouts before discovery', async t => {
+  const defaults = Config({});
+  for (const [key, [min, max, fallback]] of Object.entries(LIMITS)) {
+    assert.equal(defaults[key], fallback, key);
+    for (const value of [min, max]) {
+      assert.doesNotThrow(() => createClient({ [key]: value }));
+    }
+    for (const value of [min - 1, max + 1, min + 0.5, NaN, '10', null]) {
+      assert.throws(() => createClient({ [key]: value }), { code: 'lmstudio_config', message: new RegExp(key) });
+    }
+  }
+
+  const { client, req, requests } = await fixture(t, null, { model: '' });
+  for (const timeoutMs of [0, 1.5, 2147483648, Infinity, '1000', null]) {
+    await assert.rejects(client.chat(req({ timeoutMs })), { code: 'lmstudio_config', message: /timeoutMs/ });
+  }
+  assert.equal(requests.length, 0);
+  // Replay avoids relying on a one-millisecond round trip to the fixture.
+  const turn = req({ model: 'local-chat', id: 'first' });
+  const reply = await client.chat(turn);
+  assert.deepEqual(await client.chat({ ...turn, timeoutMs: 1 }), reply);
+});
 
 test('plain text without presets or skills must fit the local context budget', async t => {
   const { client, req, requests } = await fixture(t, null, { historyChars: 1500 });
@@ -133,6 +158,43 @@ test('history persists across restart, isolates conversations/models, replays id
   assert.equal(chats(requests).at(-1).body.messages.length, 1);
 });
 
+test('reusing a nested conversation key cannot redirect reads or writes during model discovery or queuing', async t => {
+  const { client, req, requests } = await fixture(t, null, { model: '' });
+  const key = user => ['plugin', { user, topic: [1, null, true] }];
+  for (const model of ['local-chat', undefined]) {
+    const conversation = key('alice');
+    await client.chat(req({ conversation: key('bob'), model, input: 'B1' }));
+    const first = client.chat(req({ conversation, model, input: 'A1' }));
+    conversation[1].user = 'bob';
+    await first;
+    await client.chat(req({ conversation: key('alice'), model, input: 'A2' }));
+    await client.chat(req({ conversation, model, input: 'B2' }));
+    assert.deepEqual(chats(requests).slice(-4).map(r => r.body.messages.map(m => m.content)), [
+      ['B1'], ['A1'], ['A1', '本地回复', 'A2'], ['B1', '本地回复', 'B2'],
+    ]);
+    client.clearHistory(key('alice'));
+    client.clearHistory(key('bob'));
+  }
+});
+
+test('invalid JSON conversation keys cannot query or clear the history of a valid null key', async t => {
+  const { client, req, requests } = await fixture(t, null, { model: '' });
+  const conversation = ['plugin', null];
+  await client.chat(req({ conversation, input: '第一轮' }));
+  const before = requests.length;
+  const cycle = [];
+  cycle.push(cycle);
+  const error = { code: 'lmstudio_input', message: /conversation/ };
+  for (const part of [undefined, NaN, Infinity, -Infinity, Symbol(), () => {}, 1n, { user: undefined }, Array(1), cycle]) {
+    const invalid = ['plugin', part];
+    await assert.rejects(client.chat(req({ conversation: invalid })), error);
+    assert.throws(() => client.clearHistory(invalid), error);
+  }
+  assert.equal(requests.length, before);
+  await client.chat(req({ conversation, input: '第二轮' }));
+  assert.deepEqual(chats(requests).at(-1).body.messages.map(m => m.content), ['第一轮', '本地回复', '第二轮']);
+});
+
 test('clearHistory scopes explicit and configured models and clears every persisted model in auto mode', async t => {
   const { root, baseUrl, client, req } = await fixture(t, null, { model: '' });
   const topic = req().conversation;
@@ -201,6 +263,24 @@ test('history budget drops whole pairs by turns and char limits', async t => {
   assert.equal(chats(requests).at(-1).body.messages.length, 1);
 });
 
+test('multimodal budgets count exactly the text segments sent, including whitespace in stored turns', async t => {
+  const { client, requests, req } = await fixture(t, null, { historyChars: 1500 });
+  const image = { type: 'image', bytes: visionPng({ width: 16, height: 16 }) };
+  const input = [{ type: 'text', text: ' '.repeat(1492) + 'A' }, image, { type: 'text', text: 'BC' }];
+  await assert.rejects(client.chat(req({ input, system: '123456' })), { code: 'lmstudio_context' });
+  assert.equal(requests.length, 0);
+  await client.chat(req({ input, system: '12345' }));
+  assert.equal(chats(requests)[0].body.messages.at(-1).content[0].text, input[0].text);
+
+  // The stored 1495 characters and four-character answer leave room for just one more character.
+  await client.chat(req({ input: '继续' }));
+  assert.deepEqual(chats(requests)[1].body.messages, [{ role: 'user', content: '继续' }]);
+
+  // Unlike plain text, separate multimodal segments have no implicit newline.
+  await client.chat(req({ input: [{ type: 'text', text: 'x'.repeat(1499) }, image, { type: 'text', text: 'y' }] }));
+  assert.equal(chats(requests)[2].body.messages.length, 1);
+});
+
 test('cancellation and timeout leave no committed history and never auto-retry', async t => {
   let reached;
   const started = new Promise(resolve => { reached = resolve; });
@@ -261,6 +341,25 @@ test('length-limited responses disclose truncation and check reply size before c
   assert.equal(fs.existsSync(client.history.location([baseUrl, ['alice', 'trunc-2'], 'local-chat']).file), false);
 
   await assert.rejects(client.chat(req({ input: '   ' })), err => err.code === 'lmstudio_input');
+});
+
+test('truncated replies expose raw content and replay the original hint across preset changes', async t => {
+  const { root, baseUrl, client, requests, req } = await fixture(t, (_req, res) => {
+    res.end(JSON.stringify({ choices: [{ message: { content: '原始文本' }, finish_reason: 'length' }] }));
+  });
+  const capped = { request: { max_tokens: 64 } };
+  const first = await client.chat(req({ id: 'uncapped' }));
+  const second = await client.chat(req({ id: 'capped', preset: capped }));
+  assert.equal(first.rawText, '原始文本');
+  assert.equal(second.rawText, '原始文本');
+  assert.doesNotMatch(first.text, /预设/);
+  assert.match(second.text, /预设/);
+  assert.equal(chats(requests)[1].body.messages[1].content, first.rawText);
+
+  const peer = createClient({ root, baseUrl, model: 'local-chat' });
+  assert.deepEqual(await peer.chat(req({ id: 'uncapped', preset: capped })), first);
+  assert.deepEqual(await peer.chat(req({ id: 'capped' })), second);
+  assert.equal(requests.length, 2);
 });
 
 test('presets and skills pin system prompt, apply sampling params, and reserve context budget', async t => {
@@ -442,4 +541,37 @@ test('clearing during model discovery discards only turns covered by that clear'
     const { file } = client.history.location([baseUrl, conversation, 'local-chat']);
     assert.equal(fs.existsSync(file), target === 'other-model', `cleared ${target || 'all models'}`);
   }
+});
+
+test('cleared requests cannot read or replay newer history after delayed model discovery', async t => {
+  const { root, baseUrl, client, req, requests } = await fixture(t, null, { model: '' });
+  const peer = createClient({ root, baseUrl, model: 'local-chat' });
+  const selected = gate();
+  client.api.resolveModel = () => selected.promise;
+  const previous = client.chat(req({ id: 'same-id', input: '旧问题' }));
+  peer.clearHistory(req().conversation);
+  await peer.chat(req({ id: 'same-id', input: '新问题' }));
+  selected.open('local-chat');
+  await previous;
+  await peer.chat(req({ input: '下一轮' }));
+  assert.deepEqual(chats(requests).map(r => r.body.messages.map(m => m.content)), [
+    ['新问题'],
+    ['旧问题'],
+    ['新问题', '本地回复', '下一轮'],
+  ]);
+});
+
+test('a request cleared while in the history queue proceeds without reading or writing history', async t => {
+  const { baseUrl, client, req, requests } = await fixture(t);
+  const identity = [baseUrl, req().conversation, 'local-chat'];
+  const release = gate();
+  const running = client.history.withLock(identity, undefined, () => release.promise);
+  const load = t.mock.method(client.history, 'load');
+  const queued = client.chat(req({ input: '排队问题' }));
+  client.clearHistory(req().conversation);
+  release.open();
+  await Promise.all([running, queued]);
+  assert.equal(load.mock.calls.length, 0);
+  assert.equal(fs.existsSync(client.history.location(identity).file), false);
+  assert.deepEqual(chats(requests)[0].body.messages, [{ role: 'user', content: '排队问题' }]);
 });

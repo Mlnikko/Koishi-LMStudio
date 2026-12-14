@@ -9,6 +9,12 @@ const { App, Bot, h } = require('koishi');
 const plugin = require('..');
 const { visionPng } = require('./vision-fixture.cjs');
 
+// Early Koishi 4.18 versions can send an empty fragment after a command reply.
+function recordReply(sent, content) {
+  const elements = h.normalize(content);
+  if (elements.length) sent.push(elements);
+}
+
 test('standalone Koishi routes scoped commands, multimodal history, presets, skills and resets', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'koishi-standalone-lm-'));
   const requests = [];
@@ -39,7 +45,7 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
   class TestBot extends Bot {
     async start() { this.online(); }
     async stop() {}
-    async sendMessage(_channel, content) { sent.push(h.normalize(content)); return ['outgoing-id']; }
+    async sendMessage(_channel, content) { recordReply(sent, content); return ['outgoing-id']; }
   }
   let bot;
   app.plugin(ctx => { bot = new TestBot(ctx, {}, 'qq'); bot.user = { id: 'bot' }; });
@@ -113,9 +119,10 @@ test('standalone Koishi routes scoped commands, multimodal history, presets, ski
 
   await send('<at id="bot"/> /lm.model model-b', { direct: false });
   assert.deepEqual(routes.splice(0), ['/v1/models']);
-  rejection = 'context window exceeded';
+  rejection = 'context window exceeded for private-prompt';
   await send('<at id="bot"/> /lm 上下文错误', { direct: false });
-  assert.match(sent.at(-1).join(''), /context window exceeded/);
+  assert.match(sent.at(-1).join(''), /超过模型的上下文上限/);
+  assert.doesNotMatch(sent.at(-1).join(''), /private-prompt/);
   assert.deepEqual(routes.splice(0), ['/v1/chat/completions', '/v1/models']);
 
   models = ['model-a'];
@@ -156,7 +163,7 @@ test('Koishi commands work out of the box, preserve quotes/flags/tags, and suppo
   class TestBot extends Bot {
     async start() { this.online(); }
     async stop() {}
-    async sendMessage(_channel, content) { sent.push(h.normalize(content)); return ['out-id']; }
+    async sendMessage(_channel, content) { recordReply(sent, content); return ['out-id']; }
   }
   let bot;
   app.plugin(ctx => { bot = new TestBot(ctx, {}, 'qq'); bot.user = { id: 'bot' }; });
@@ -185,6 +192,10 @@ test('Koishi commands work out of the box, preserve quotes/flags/tags, and suppo
       bot.dispatch(s);
     });
   }
+
+  await dispatchSession([h.text('/lm.skill demo')]);
+  assert.match(sent.at(-1).join(''), /技能目录不存在/);
+  assert.doesNotMatch(sent.at(-1).join(''), /non-existent-skills/);
 
   await dispatchSession([h.text('/lm 解释一下')], { content: '被引用内容', elements: [h.text('被引用内容')] });
   assert.equal(requests.at(-1).messages.at(-1).content, '被引用内容\n解释一下');
@@ -219,10 +230,15 @@ test('Koishi commands work out of the box, preserve quotes/flags/tags, and suppo
   await waitChat;
   await dispatchSession([h.text('/lm.models')]);
   assert.match(sent.at(-1).join(''), /only-model/);
+  const beforeStop = sent.length;
   await dispatchSession([h.text('/lm.stop')]);
   await slowDone;
-  assert.ok(sent.some(msg => /已发送停止请求/.test(msg.join(''))));
-  assert.ok(sent.some(msg => /已停止/.test(msg.join(''))));
+  assert.deepEqual(sent.slice(beforeStop).map(msg => msg.join('')), ['已停止本次请求。']);
+  assert.deepEqual(fs.readdirSync(historyDir).filter(f => f.endsWith('.json')), []);
+  holdChat = false;
+  await dispatchSession([h.text('/lm 继续')]);
+  assert.equal(sent.at(-1).join(''), 'ok');
+  assert.deepEqual(requests.at(-1).messages.map(m => m.content), ['继续']);
 
   const sessionDir = path.join(root, 'local/sessions');
   const [stateFile] = fs.readdirSync(sessionDir);
@@ -296,6 +312,7 @@ test('ctx.lmstudio service supports direct chat, service-only mode, and isolated
     const reply = await app.lmstudio.chat({ input: 'hello' });
     assert.deepEqual(reply, { text: 'service-ok', truncated: false, model: 'm1' });
 
+    assert.throws(() => app.lmstudio.createClient({ historyTurns: 0 }), { code: 'lmstudio_config' });
     const custom = app.lmstudio.createClient({ baseUrl: urlB });
     assert.deepEqual(await custom.models(), ['m2']);
 
